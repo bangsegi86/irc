@@ -38,6 +38,7 @@
         <div class="stat"><small>가입자</small><b id="stUsers">–</b></div>
         <div class="stat"><small>채팅방</small><b id="stRooms">–</b></div>
         <div class="stat"><small>저장된 메시지</small><b id="stMessages">–</b></div>
+        <div class="stat"><small>보관 중인 파일</small><b id="stStored">–</b></div>
       </div>
 
       <h2>지금 접속한 사람</h2>
@@ -115,6 +116,15 @@
         <label class="switch"><input id="sLog" type="checkbox"><span><b>기록 남기기</b><small>접속, 로그인, 메시지 전송 등을 IP와 함께 남깁니다. 메시지 내용·파일 이름·비밀번호는 남기지 않습니다.</small></span></label>
         <label>기록 보관 기간(일) <small>이보다 오래된 기록 파일은 자동으로 지웁니다. 0이면 지우지 않습니다.</small><input id="sLogDays" type="number" min="0" max="36500" required></label>
 
+        <h2>파일 보관</h2>
+        <label class="switch"><input id="sFileStore" type="checkbox"><span><b>작은 파일은 서버에 잠깐 보관</b><small>보낸 사람이 꺼져 있어도 받을 수 있습니다. 정한 날짜가 지나면 자동으로 지웁니다. 큰 파일은 지금처럼 보낸 사람 PC에서 직접 받습니다.</small></span></label>
+        <div class="fieldRow">
+          <label>파일 하나 최대(MB)<input id="sFileMB" type="number" min="1" max="500" required></label>
+          <label>보관 일수<input id="sFileDays" type="number" min="1" max="30" required></label>
+          <label>전체 한도(MB)<input id="sFileTotal" type="number" min="10" max="1000000" required></label>
+        </div>
+        <p id="sFileNote" class="hint"></p>
+
         <h2>보관</h2>
         <label>메시지 보관 기간(일) <small>이보다 오래된 대화를 자동으로 지웁니다. 0이면 지우지 않습니다.</small><input id="sRetention" type="number" min="0" max="36500" required></label>
 
@@ -129,7 +139,7 @@
 
       <div class="card form">
         <h2>폴더</h2>
-        <p class="hint">데이터(계정·방·대화)는 <code id="dataPath"></code> 에 있습니다. 이 폴더를 통째로 다른 PC로 옮기면 그 PC가 서버를 이어받을 수 있습니다. 파일·이미지는 서버에 저장되지 않습니다.</p>
+        <p class="hint">데이터(계정·방·대화)는 <code id="dataPath"></code> 에 있습니다. 이 폴더를 통째로 다른 PC로 옮기면 그 PC가 서버를 이어받을 수 있습니다. 파일·이미지는 '파일 보관'을 켠 경우에만 정한 날짜까지 <code>files</code> 폴더에 잠깐 둡니다.</p>
         <div class="row"><button type="button" id="btnOpenData">데이터 폴더 열기</button><button type="button" id="btnOpenLogs">기록 폴더 열기</button></div>
       </div>
     </section>

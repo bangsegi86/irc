@@ -30,13 +30,14 @@ const KIND_CAT = {
   '관리자: 비밀번호 초기화': 'server', '관리자: 계정 정지': 'server', '관리자: 정지 해제': 'server', '관리자: 강제 로그아웃': 'server', '관리자: 방 삭제': 'server', '로그인 성공': 'login', '로그인 실패': 'login', '가입 실패': 'login',
   '방 생성': 'room', '방 입장': 'room', '방 나감': 'room', '초대': 'room', '초대 수락': 'room', '초대 거절': 'room',
   '메시지': 'msg', '1:1 메시지': 'msg', '호출': 'msg', '대화 검색': 'msg',
-  '파일 요청': 'file', '파일 전송 시작': 'file', '파일 전송 완료': 'file', '파일 전송 취소': 'file', '파일 원본 없음': 'file',
+  '파일 요청': 'file', '파일 서버 보관': 'file', '파일 서버에서 받기': 'file', '보관 파일 삭제': 'file', '파일 전송 시작': 'file', '파일 전송 완료': 'file', '파일 전송 취소': 'file', '파일 원본 없음': 'file',
   '서버 시작': 'server', '서버 중지': 'server', '서버 시작 실패': 'server', '요청 실패': 'server',
   '업데이트 등록': 'server', '업데이트 해제': 'server', '업데이트 받기': 'file',
 };
 const PROBLEMS = new Set(['로그인 실패', '가입 실패', '요청 실패', '파일 전송 취소', '파일 원본 없음', '서버 시작 실패']);
 const REASONS = {
   bad_login: '닉네임 또는 비밀번호가 틀림', bad_token: '저장된 로그인이 만료됨(다른 서버 데이터이거나 초기화됨)', bad_server_password: '서버 접속 암호가 틀림',
+  disabled: '파일 보관 꺼짐', not_stored: '보관 기간 끝남', too_big: '보관하기엔 큰 파일', full: '보관 공간 가득 참', exists: '이미 보관됨', expired: '보관 기한 지남', bad_size: '크기가 다름', aborted: '올리다 끊김', disk: '디스크 저장 실패',
   suspended: '정지된 계정', bad_password_current: '지금 비밀번호가 틀림', same_password: '같은 비밀번호로 바꾸려 함',
   nick_taken: '이미 있는 닉네임', same_nick: '지금 닉네임과 같음', bad_nick: '닉네임 형식이 맞지 않음', bad_password: '비밀번호가 너무 짧음', auth: '로그인하지 않고 요청함',
   not_member: '그 방의 구성원이 아님', no_room: '없는 방', private_room: '비공개 방(초대 필요)', name_taken: '같은 이름의 방이 있음', bad_name: '방 이름 형식이 맞지 않음',
@@ -75,6 +76,9 @@ function describe(kind, f) {
     case '1:1 메시지': return [`${f.상대} 님에게 1:1 메시지를 보냈습니다`, [f.파일크기 != null ? `파일 ${size(f.파일크기)}` : `${f.글자수}자`, f.서식 && '서식 있음', f.답글 && '답글', f.번호 && `#${f.번호}`].filter(Boolean).join(' · ')];
     case '대화 검색': return [`대화를 검색했습니다`, [f.범위, f.결과 != null && `${f.결과}건`].filter(Boolean).join(' · ')];
     case '호출': return [`${f.대상} 님을 호출했습니다`, [f.방 && `방 '${f.방}'`, f.상대접속 === '예' ? '상대 접속 중' : '상대 자리 비움(다음 접속 때 전달)'].filter(Boolean).join(' · ')];
+    case '파일 서버 보관': return ['파일을 서버에 보관했습니다', [size(f.크기), f.보관기한 && `${f.보관기한}까지`, f.메시지번호 && `메시지 #${f.메시지번호}`].filter(Boolean).join(' · ')];
+    case '파일 서버에서 받기': return ['서버에 보관된 파일을 받았습니다', [size(f.크기), f.메시지번호 && `메시지 #${f.메시지번호}`].filter(Boolean).join(' · ')];
+    case '보관 파일 삭제': return [`보관 파일 ${f.개수}개를 지웠습니다`, f.사유 || ''];
     case '파일 요청': return ['파일 받기를 요청했습니다', [f.크기 != null && size(f.크기), f.전송번호 && `전송 ${f.전송번호}`, f.메시지번호 && `메시지 #${f.메시지번호}`].filter(Boolean).join(' · ')];
     case '파일 전송 시작': return ['파일을 보내기 시작했습니다', [f.방식, f.전송번호 && `전송 ${f.전송번호}`].filter(Boolean).join(' · ')];
     case '파일 전송 완료': return ['파일 전송이 끝났습니다', [f.방식, f.전송번호 && `전송 ${f.전송번호}`].filter(Boolean).join(' · ')];
@@ -296,6 +300,7 @@ async function tick() {
   $('stUsers').textContent = st ? `${st.users}명` : '–';
   $('stRooms').textContent = st ? `${st.rooms}개` : '–';
   $('stMessages').textContent = st ? `${st.messages.toLocaleString('ko-KR')}건` : '–';
+  $('stStored').textContent = st?.stored ? `${st.stored.n}개 · ${size(st.stored.bytes) || '0B'}` : '–';
   const body = $('connTable').tBodies[0];
   const conns = st ? [...st.connections].sort((a, b) => a.nick.localeCompare(b.nick, 'ko') || a.since - b.since) : [];
   body.replaceChildren(...(conns.length ? conns.map((c) => el('tr', {}, el('td', {}, el('b', {}, c.nick)), el('td', { className: 'mono' }, c.ip), versionCell(c.version), el('td', {}, duration((Date.now() - c.since) / 1000))))
@@ -313,12 +318,23 @@ async function tick() {
 // ---------------- 설정 ----------------
 function fillSettings(v) {
   $('sPort').value = v.port; $('sPassword').value = v.serverPassword; $('sLog').checked = v.log; $('sLogDays').value = v.logDays;
+  $('sFileStore').checked = v.fileStore; $('sFileMB').value = v.fileStoreMB; $('sFileDays').value = v.fileStoreDays; $('sFileTotal').value = v.fileStoreTotalMB; fileNote();
   $('sRetention').value = v.retentionDays; $('sAutoStart').checked = v.autoStart; $('sLaunch').checked = v.launchAtLogin; $('sTheme').value = v.theme;
 }
 const readSettings = () => ({
   port: Number($('sPort').value), serverPassword: $('sPassword').value.trim(), log: $('sLog').checked, logDays: Number($('sLogDays').value),
+  fileStore: $('sFileStore').checked, fileStoreMB: Number($('sFileMB').value), fileStoreDays: Number($('sFileDays').value), fileStoreTotalMB: Number($('sFileTotal').value),
   retentionDays: Number($('sRetention').value), autoStart: $('sAutoStart').checked, launchAtLogin: $('sLaunch').checked, theme: $('sTheme').value,
 });
+
+// 보관 기한을 예로 보여 준다: 오늘 보낸 파일이 언제 지워지는지
+function fileNote() {
+  const on = $('sFileStore').checked;
+  for (const id of ['sFileMB', 'sFileDays', 'sFileTotal']) $(id).disabled = !on;
+  const days = Math.max(1, Number($('sFileDays').value) || 1);
+  const today = new Date(), d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + days);
+  $('sFileNote').textContent = on ? `예) 오늘(${today.getMonth() + 1}월 ${today.getDate()}일) 보낸 ${$('sFileMB').value}MB 이하 파일은 ${d.getMonth() + 1}월 ${d.getDate()}일 0시에 지워집니다. 보관 파일이 모두 ${$('sFileTotal').value}MB를 넘으면 새 파일은 보관하지 않습니다.` : '꺼 두면 파일은 보낸 사람 PC가 켜져 있을 때만 받을 수 있습니다.';
+}
 
 function show(view) {
   ui.view = view;
@@ -345,6 +361,7 @@ async function init() {
   $('btnLogFolder').onclick = $('btnOpenLogs').onclick = () => window.srv.openLogs();
   $('btnOpenData').onclick = () => window.srv.openData();
   $('userSearch').oninput = renderUsers;
+  for (const id of ['sFileStore', 'sFileMB', 'sFileDays', 'sFileTotal']) $(id).addEventListener('input', fileNote);
   $('btnTempCopy').onclick = () => { window.srv.copy($('tempPw').textContent); $('btnTempCopy').textContent = '복사됨'; setTimeout(() => { $('btnTempCopy').textContent = '복사'; }, 1200); };
   $('btnTempClose').onclick = () => { $('tempBox').hidden = true; };
   window.srv.onAdmin(() => { tick(); if (ui.view === 'users') renderUsers(); });

@@ -1,6 +1,6 @@
 // 사랑방 서버: WebSocket 프로토콜 처리
 import { createServer } from 'node:http';
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { openDb, hashPassword, verifyPassword, newToken, tempPassword, dmKey } from './db.js';
@@ -36,6 +36,7 @@ function cleanRich(input) {
   return { text, rich: formatted ? JSON.stringify(nodes) : null };
 }
 const MAX_CHUNK = 512 * 1024; // 파일 조각 최대 크기
+const MB = 1024 * 1024;
 const OFFER_TIMEOUT_MS = 10_000;
 const MAX_NOTICES = 100; // 사용자당 보관하는 알림 수
 
@@ -44,7 +45,7 @@ class ChatError extends Error {
 }
 const fail = (code, message) => { throw new ChatError(code, message); };
 
-export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:', serverPassword = '', retentionDays = 0, log = {}, updatesDir = null, onAdmin = null } = {}) {
+export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:', serverPassword = '', retentionDays = 0, log = {}, updatesDir = null, onAdmin = null, files = {}, clock = Date.now } = {}) {
   const db = openDb(dbPath);
   const logger = createLogger(log);
   // 채팅(WebSocket)과 클라이언트 업데이트 파일 내려받기(HTTP)를 같은 포트에서 받는다
@@ -56,7 +57,7 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
   let nextTransferId = 1;
 
   const q = (sql) => db.prepare(sql);
-  const now = () => Date.now();
+  const now = () => clock(); // 점검에서 시간을 앞당겨 볼 수 있게
 
   // ---------- 조회 도우미 ----------
   const userById = (id) => q('SELECT id, nick FROM users WHERE id = ?').get(id);
@@ -77,7 +78,11 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
     const m = { id: row.id, from: { id: sender.id, nick: sender.nick }, text: row.text, ts: row.ts };
     if (row.room_id) m.roomId = row.room_id;
     else m.dm = row.dm_key.split(':').map(Number);
-    if (row.file) m.file = JSON.parse(row.file);
+    if (row.file) {
+      m.file = JSON.parse(row.file);
+      const s = store && storedRow(row.id);
+      if (s && s.expires > now()) m.file.stored = { expires: s.expires };
+    }
     if (row.rich) m.rich = JSON.parse(row.rich);
     if (row.reply_to) {
       const o = q('SELECT id, sender_id, text, file FROM messages WHERE id = ?').get(row.reply_to);
@@ -129,7 +134,7 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
   function sessionPayload(user, token) {
     const rooms = q('SELECT room_id FROM members WHERE user_id = ?').all(user.id).map((r) => roomView(r.room_id));
     const mustChange = !!q('SELECT must_change FROM users WHERE id = ?').get(user.id)?.must_change;
-    return { user: { id: user.id, nick: user.nick }, token, rooms, invites: invitesFor(user.id), notices: noticesFor(user.id), clientUpdate: updateInfo(), mustChange };
+    return { user: { id: user.id, nick: user.nick }, token, rooms, invites: invitesFor(user.id), notices: noticesFor(user.id), clientUpdate: updateInfo(), mustChange, fileStore: store ? { maxBytes: store.maxBytes, days: store.days } : null };
   }
 
   function removeRoom(roomId) {
@@ -141,6 +146,124 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
     q('DELETE FROM rooms WHERE id = ?').run(roomId);
   }
   let beforeRoomRemoved = null; // 서버에 보관한 파일 정리 등(아래에서 설정)
+
+  // ---------- 작은 파일 서버 보관: 보낸 사람이 꺼져 있어도 받을 수 있게 정해진 날짜까지만 둔다 ----------
+  // files: { dir, enabled, maxMB(파일 하나), days(보관 일수), totalMB(전체 한도) }
+  const fileDir = files.dir || null;
+  const store = fileDir && files.enabled !== false ? {
+    dir: fileDir,
+    maxBytes: Math.max(0, Number(files.maxMB ?? 10)) * MB,
+    days: Math.max(1, Math.round(Number(files.days ?? 2))),
+    totalBytes: Math.max(0, Number(files.totalMB ?? 2048)) * MB,
+  } : null;
+  if (fileDir) mkdirSync(fileDir, { recursive: true });
+  const uploading = new Map(); // msgId -> size (올리는 중)
+  const storedPath = (msgId, ext = 'bin') => join(fileDir, `${Number(msgId)}.${ext}`);
+  const storedRow = (msgId) => q('SELECT size, expires FROM stored_files WHERE msg_id = ?').get(msgId);
+  const storedUsage = () => q('SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM stored_files').get();
+  // 보관 기한: 보낸 날짜에서 N일 뒤 0시 (서버 PC의 시간 기준). 예) 2일, 23일 오후에 보냄 → 25일 0시에 삭제
+  const expiryFor = (ts, days = store.days) => { const d = new Date(ts); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + days); return d.getTime(); };
+  const fmtExpiry = (t) => { const d = new Date(t); return `${d.getMonth() + 1}월 ${d.getDate()}일 0시`; };
+  function dropStored(msgIds, why) {
+    if (!fileDir || !msgIds.length) return;
+    for (const id of msgIds) {
+      try { unlinkSync(storedPath(id)); } catch { /* 이미 없음 */ }
+      q('DELETE FROM stored_files WHERE msg_id = ?').run(id);
+    }
+    logger.log('보관 파일 삭제', { 개수: msgIds.length, 사유: why });
+  }
+  function sweepStored() {
+    if (!fileDir) return;
+    dropStored(q('SELECT msg_id FROM stored_files WHERE expires <= ?').all(now()).map((r) => r.msg_id), '보관 기한 지남');
+    dropStored(q('SELECT s.msg_id FROM stored_files s LEFT JOIN messages m ON m.id = s.msg_id WHERE m.id IS NULL').all().map((r) => r.msg_id), '메시지가 지워짐');
+    // 올리다 끊긴 조각, 목록에 없는 파일 정리(이 폴더는 사랑방 전용)
+    for (const name of readdirSync(fileDir)) {
+      const f = /^(\d+)\.(bin|part)$/.exec(name);
+      if (!f) continue;
+      const id = Number(f[1]);
+      if (f[2] === 'part' ? !uploading.has(id) : !storedRow(id)) try { unlinkSync(join(fileDir, name)); } catch { /* 쓰는 중 */ }
+    }
+  }
+  let storeTimer = null, midnightTimer = null;
+  if (fileDir) {
+    sweepStored();
+    storeTimer = setInterval(sweepStored, 3_600_000); // PC가 잠들었다 깬 경우 등을 위해 한 시간마다도 확인
+    storeTimer.unref();
+    const atMidnight = () => {
+      const d = new Date(); d.setHours(24, 0, 5, 0);
+      midnightTimer = setTimeout(() => { sweepStored(); atMidnight(); }, d.getTime() - Date.now());
+      midnightTimer.unref();
+    };
+    atMidnight();
+    beforeRoomRemoved = (roomId) => dropStored(q('SELECT s.msg_id FROM stored_files s JOIN messages m ON m.id = s.msg_id WHERE m.room_id = ?').all(roomId).map((r) => r.msg_id), '방 삭제');
+  }
+
+  // PUT /files/<메시지번호>: 보낸 사람이 파일 내용을 올림 · GET: 받을 권한이 있는 사람이 내려받음
+  function handleStoredFile(req, res, msgId, url, ip) {
+    const kind = req.method === 'PUT' ? '파일 서버 보관' : '파일 서버에서 받기';
+    let nick;
+    const json = (code, body) => { if (res.headersSent) return res.destroy(); res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(body)); };
+    const refuse = (code, error, message) => { logger.log('요청 실패', { ip, 닉네임: nick, 요청: kind, 사유: error }); json(code, { error, message }); if (req.method === 'PUT') req.resume(); };
+    if (!store) return refuse(404, 'disabled', '이 서버는 파일을 보관하지 않도록 설정되어 있습니다.');
+    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '') || String(url.searchParams.get('token') || '');
+    const session = q('SELECT user_id FROM sessions WHERE token = ?').get(token);
+    const user = session && q('SELECT id, nick, suspended FROM users WHERE id = ?').get(session.user_id);
+    if (!user || user.suspended) return refuse(401, 'auth', '로그인한 클라이언트만 쓸 수 있습니다.');
+    nick = user.nick;
+    const row = q('SELECT * FROM messages WHERE id = ?').get(msgId);
+    if (!row || !row.file) return refuse(404, 'no_file', '파일 메시지를 찾을 수 없습니다.');
+    const file = JSON.parse(row.file);
+    const targets = row.room_id ? memberIds(row.room_id) : row.dm_key.split(':').map(Number);
+
+    if (req.method === 'PUT') {
+      if (row.sender_id !== user.id) return refuse(403, 'forbidden', '보낸 사람만 올릴 수 있습니다.');
+      if (storedRow(msgId) || uploading.has(msgId)) return refuse(409, 'exists', '이미 서버에 보관된 파일입니다.');
+      if (file.size > store.maxBytes) return refuse(413, 'too_big', `서버 보관은 파일 하나에 ${Math.round(store.maxBytes / MB)}MB까지만 됩니다.`);
+      if (Number(req.headers['content-length']) !== file.size) return refuse(400, 'bad_size', '파일 크기가 메시지와 다릅니다.');
+      const expires = expiryFor(row.ts);
+      if (expires <= now()) return refuse(410, 'expired', '보관 기한이 이미 지난 파일입니다.');
+      const reserved = [...uploading.values()].reduce((a, b) => a + b, 0);
+      if (storedUsage().bytes + reserved + file.size > store.totalBytes) return refuse(507, 'full', '서버의 파일 보관 공간이 가득 찼습니다.');
+      uploading.set(msgId, file.size);
+      const part = storedPath(msgId, 'part');
+      const out = createWriteStream(part);
+      let got = 0, done = false;
+      const abort = (code, error, message) => {
+        if (done) return;
+        done = true;
+        uploading.delete(msgId);
+        out.destroy();
+        try { unlinkSync(part); } catch { /* 없음 */ }
+        if (!res.writableEnded) refuse(code, error, message);
+      };
+      req.on('data', (chunk) => { got += chunk.length; if (got > file.size) { abort(400, 'bad_size', '파일 크기가 메시지와 다릅니다.'); req.destroy(); } });
+      req.on('close', () => { if (!req.complete) abort(400, 'aborted', '올리다가 연결이 끊겼습니다.'); });
+      out.on('error', () => abort(500, 'disk', '서버 PC에 파일을 저장하지 못했습니다.'));
+      out.on('finish', () => {
+        if (done) return;
+        if (got !== file.size) return abort(400, 'bad_size', '파일 크기가 메시지와 다릅니다.');
+        done = true;
+        uploading.delete(msgId);
+        try { renameSync(part, storedPath(msgId)); } catch { try { unlinkSync(part); } catch { /* 없음 */ } return refuse(500, 'disk', '서버 PC에 파일을 저장하지 못했습니다.'); }
+        q('INSERT OR REPLACE INTO stored_files (msg_id, size, created, expires) VALUES (?, ?, ?, ?)').run(msgId, file.size, now(), expires);
+        logger.log('파일 서버 보관', { ip, 닉네임: nick, 메시지번호: msgId, 크기: file.size, 보관기한: fmtExpiry(expires) });
+        sendUsers(targets, { t: 'msg.file', msgId, stored: { expires } });
+        json(200, { stored: { expires } });
+      });
+      req.pipe(out);
+      return;
+    }
+    if (req.method === 'GET') {
+      if (!targets.includes(user.id)) return refuse(403, 'forbidden', '이 파일을 받을 권한이 없습니다.');
+      const s = storedRow(msgId);
+      if (!s || s.expires <= now() || !existsSync(storedPath(msgId))) return refuse(404, 'not_stored', '서버 보관 기간이 끝났거나 서버에 보관되지 않은 파일입니다.');
+      logger.log('파일 서버에서 받기', { ip, 닉네임: nick, 메시지번호: msgId, 크기: s.size });
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': s.size });
+      createReadStream(storedPath(msgId)).on('error', () => res.destroy()).pipe(res);
+      return;
+    }
+    refuse(405, 'method', '지원하지 않는 요청입니다.');
+  }
 
   function kickUser(userId, reason) {
     for (const c of [...(online.get(userId) || [])]) {
@@ -175,6 +298,8 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
   function handleHttp(req, res) {
     const url = new URL(req.url, 'http://localhost');
     const plain = (code, text) => { res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(text); };
+    const stored = /^\/files\/(\d+)$/.exec(url.pathname);
+    if (stored) return handleStoredFile(req, res, Number(stored[1]), url, (req.socket.remoteAddress || '?').replace(/^::ffff:/, ''));
     if (req.method !== 'GET' || url.pathname !== '/update/client') return plain(426, '사랑방 서버입니다. 사랑방 클라이언트 프로그램으로 접속해 주세요.');
     const session = q('SELECT user_id FROM sessions WHERE token = ?').get(String(url.searchParams.get('token') || ''));
     const ip = (req.socket.remoteAddress || '?').replace(/^::ffff:/, '');
@@ -611,6 +736,7 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
     get port() { return httpServer.address().port; },
     updateInfo,
     // 새 설치 파일을 등록(또는 해제)한 뒤 호출: 접속 중인 클라이언트에게 바로 알린다
+    sweepStored, // 점검용: 보관 기한 정리를 지금 실행
     announceUpdate() { const update = updateInfo(); sendAll({ t: 'update.available', update }); logger.log(update ? '업데이트 등록' : '업데이트 해제', update ? { 버전: update.version, 크기: update.size } : {}); return update; },
     // ---------- 관리자 기능(서버 화면 전용, 접속자는 부를 수 없음) ----------
     admin: {
@@ -678,12 +804,15 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
       const connections = [];
       for (const set of online.values()) for (const c of set) connections.push({ ip: c.ip, nick: c.user.nick, since: c.since, version: c.clientVersion || null, platform: c.clientPlatform || null });
       const count = (table) => q(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
-      return { connections, waiting: wss.clients.size - connections.length, users: count('users'), rooms: count('rooms'), messages: count('messages'), resetRequests: q('SELECT COUNT(*) AS n FROM reset_requests WHERE done = 0').get().n };
+      return { connections, waiting: wss.clients.size - connections.length, users: count('users'), rooms: count('rooms'), messages: count('messages'), resetRequests: q('SELECT COUNT(*) AS n FROM reset_requests WHERE done = 0').get().n,
+        stored: fileDir ? { ...storedUsage(), policy: store ? { maxBytes: store.maxBytes, days: store.days, totalBytes: store.totalBytes } : null } : null };
     },
     // reason: 'stop'(운영자가 끔) | 'restart'(설정을 바꿔 다시 시작) — 접속자 화면에 이유를 알린다
     close({ reason = 'stop' } = {}) {
       for (const c of wss.clients) if (c.readyState === 1) c.send(JSON.stringify({ t: 'server.closing', reason })); // 로그인 전 연결에도 알린다
       clearInterval(sweeper);
+      clearInterval(storeTimer);
+      clearTimeout(midnightTimer);
       logger.log('서버 중지', {});
       logger.close();
       for (const tr of transfers.values()) clearTimeout(tr.timer);
@@ -695,6 +824,7 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
         httpServer.closeAllConnections?.();
         if (!httpServer.listening) { try { db.close(); } catch { /* 이미 닫힘 */ } return resolve(); }
         httpServer.close(() => { try { db.close(); } catch { /* 이미 닫힘 */ } resolve(); });
+        httpServer.closeIdleConnections?.(); // 내려받기가 끝난 연결(keep-alive)이 끄기를 붙잡지 않게
       }));
     },
   };

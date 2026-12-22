@@ -1,0 +1,113 @@
+// 작은 파일 서버 보관 점검: 내가 보낸 작은 파일이 서버에 맡겨지고, 상대가 꺼진 뒤에도 그 사람이 보낸 파일을 받을 수 있는지.
+// 실행: SB_NODE=$(which node) npx electron test/smoke-store.js   (서버는 이 점검이 직접 켬)
+const { app, BrowserWindow, nativeImage, dialog } = require('electron');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const readline = require('node:readline');
+const crypto = require('node:crypto');
+const WebSocket = require('../../server/node_modules/ws');
+
+const PORT = 7193;
+const URL = `ws://127.0.0.1:${PORT}`, HTTP = `http://127.0.0.1:${PORT}`;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-store-'));
+app.setPath('userData', path.join(tmp, 'user'));
+app.setPath('downloads', path.join(tmp, 'downloads'));
+const shots = process.env.SB_SHOTS || tmp;
+const step = (name) => { if (process.env.SB_VERBOSE) console.log(`STEP ${name}`); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(fn, what, ms = 15000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(150)) { const v = await fn(); if (v) return v; }
+  throw new Error(`시간 초과: ${what}`);
+}
+
+const server = spawn(process.env.SB_NODE || 'node', [path.join(__dirname, '..', '..', 'server', 'scripts', 'admin-harness.mjs')], {
+  env: { ...process.env, PORT: String(PORT), FILE_DIR: path.join(tmp, 'server-files'), FILE_MB: '1', ELECTRON_RUN_AS_NODE: '' }, stdio: ['pipe', 'pipe', 'inherit'],
+});
+let ready = false;
+readline.createInterface({ input: server.stdout }).on('line', (l) => { if (JSON.parse(l).ready) ready = true; });
+
+function peer() {
+  const ws = new WebSocket(URL);
+  let id = 1;
+  const pending = new Map(), events = [];
+  ws.on('message', (d, bin) => { if (bin) return; const m = JSON.parse(d.toString()); if (pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } else events.push(m); });
+  return {
+    ws, events, open: new Promise((r) => ws.once('open', r)),
+    req: (t, body = {}) => new Promise((res) => { const n = id++; pending.set(n, res); ws.send(JSON.stringify({ t, id: n, ...body })); }),
+    next: (t, pred = () => true) => until(() => { const i = events.findIndex((e) => e.t === t && pred(e)); return i >= 0 && events.splice(i, 1)[0]; }, `상대가 ${t} 받음`),
+  };
+}
+const expectedExpiry = () => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + 2); return `${d.getMonth() + 1}월 ${d.getDate()}일 0시까지`; };
+
+async function run() {
+  await until(() => ready, '서버 켜짐');
+  require('../main.js');
+  await app.whenReady();
+  const win = await until(() => BrowserWindow.getAllWindows()[0], '창 생성');
+  const js = (code) => win.webContents.executeJavaScript(code, true);
+  const shot = async (name) => { await sleep(400); fs.writeFileSync(path.join(shots, name), (await win.capturePage()).toPNG()); };
+  const card = (name) => `[...document.querySelectorAll('#messages .file')].find((b) => b.querySelector('.fname span:not(.ic)')?.textContent === ${JSON.stringify(name)})`;
+
+  const p = peer(); await p.open;
+  const pr = await p.req('register', { nick: '맡기는사람', password: 'pass1234' });
+  const { room } = await p.req('room.create', { name: '보관점검', isPublic: true });
+
+  await until(() => js(`!document.getElementById('login').hidden`), '로그인 화면');
+  await js(`fUrl.value=${JSON.stringify(URL)}; fNick.value='받는사람'; fPass.value='pass1234'; btnRegister.click()`);
+  await until(() => js(`!document.getElementById('app').hidden`), '가입');
+  await js(`request('room.join', { roomId: ${room.id} }).then((r) => { state.rooms.set(r.room.id, r.room); renderSidebar(); return openView({ type: 'room', id: r.room.id }); })`);
+  await until(() => js(`chatTitle.textContent === '보관점검'`), '방 열림');
+  assert.deepEqual(await js(`state.fileStore`), { maxBytes: 1024 * 1024, days: 2 });
+
+  // 1. 내가 보낸 작은 파일 → 서버에 보관, 카드에 언제까지인지 표시 → 상대는 서버에서 받음
+  step('1');
+  const mine = path.join(tmp, '회의 자료.txt');
+  fs.writeFileSync(mine, crypto.randomBytes(200_000));
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [mine] });
+  await js(`btnAttach.click()`);
+  await until(() => js(`${card('회의 자료.txt')}?.querySelector('.storeTag.ok')?.textContent === ${JSON.stringify(`서버에 보관됨 · ${expectedExpiry()}`)}`), '내 파일 서버 보관 표시');
+  const stored = await p.next('msg.file');
+  const got = await fetch(`${HTTP}/files/${stored.msgId}`, { headers: { authorization: `Bearer ${pr.token}` } });
+  assert.ok(Buffer.from(await got.arrayBuffer()).equals(fs.readFileSync(mine)), '상대가 서버에서 받은 내용이 원본과 같아야 함');
+
+  // 2. 상대가 사진·문서를 보내고 서버에 맡긴 뒤 나감 → 사진은 저절로, 문서는 '받기'로 서버에서 받음
+  step('2');
+  const png = nativeImage.createFromBitmap(Buffer.alloc(120 * 80 * 4, 0x70), { width: 120, height: 80 }).toPNG();
+  const doc = crypto.randomBytes(150_000);
+  const putFile = async (name, mime, bytes) => {
+    const { msg } = await p.req('msg.send', { roomId: room.id, file: { fileId: crypto.randomUUID(), name, size: bytes.length, mime } });
+    const r = await fetch(`${HTTP}/files/${msg.id}`, { method: 'PUT', headers: { authorization: `Bearer ${pr.token}` }, body: bytes });
+    assert.equal(r.status, 200);
+    return msg;
+  };
+  await putFile('스크린샷.png', 'image/png', png);
+  await putFile('계약서.pdf', 'application/pdf', doc);
+  p.ws.close();
+  await until(() => js(`!state.users.get(${pr.user.id})?.online`), '상대가 나감');
+  // (사진은 상대가 접속해 있던 순간에 자동 받기를 시작 → 이 점검의 상대는 직접 전송에 응답하지 않으므로 기다렸다가 서버 보관본으로 넘어간다)
+  await until(() => js(`!!${card('스크린샷.png')}?.querySelector('img') && !${card('스크린샷.png')}.querySelector('.bar')`), '보낸 사람이 없어도 사진 자동으로 받아 표시', 40000);
+  const pngs = fs.readdirSync(path.join(tmp, 'downloads', 'Sarangbang')).filter((n) => n.startsWith('스크린샷'));
+  assert.deepEqual(pngs, ['스크린샷.png'], '반쯤 받은 파일이 남으면 안 됨');
+  assert.ok(fs.readFileSync(path.join(tmp, 'downloads', 'Sarangbang', '스크린샷.png')).equals(png));
+  await js(`${card('계약서.pdf')}.querySelector('.row button').click()`);
+  await until(() => fs.existsSync(path.join(tmp, 'downloads', 'Sarangbang', '계약서.pdf')) && js(`[...${card('계약서.pdf')}.querySelectorAll('.row button')].some((b) => b.textContent === '열기')`), '문서를 서버에서 받음');
+  assert.ok(fs.readFileSync(path.join(tmp, 'downloads', 'Sarangbang', '계약서.pdf')).equals(doc));
+  assert.equal(await js(`state.stats.stored`), 2);
+
+  // 3. 큰 파일(보관 한도 1MB 넘음)은 보관되지 않고, 보낸 사람이 없으면 안내
+  step('3');
+  const p2 = peer(); await p2.open;
+  await p2.req('login', { nick: '맡기는사람', password: 'pass1234' });
+  await p2.req('msg.send', { roomId: room.id, file: { fileId: crypto.randomUUID(), name: '동영상.mp4', size: 5 * 1024 * 1024, mime: 'video/mp4' } });
+  p2.ws.close();
+  await until(() => js(`${card('동영상.mp4')}?.querySelector('.status')?.textContent === '보낸 사람이 접속해 있을 때 받을 수 있습니다.'`), '큰 파일 안내');
+  await js(`document.querySelector('#messages').scrollTop = 1e9`);
+  await shot('client-stored.png');
+
+  console.log(`STORE_OK shots=${shots}`);
+}
+
+run().then(() => { server.kill(); app.exit(0); }, (e) => { console.error('STORE_FAIL', e); server.kill(); app.exit(1); });

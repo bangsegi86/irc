@@ -42,6 +42,8 @@ export function openDb(path) {
   if (!userCols.includes('suspended')) db.exec('ALTER TABLE users ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0');
   if (!userCols.includes('must_change')) db.exec('ALTER TABLE users ADD COLUMN must_change INTEGER NOT NULL DEFAULT 0');
   if (!userCols.includes('last_seen')) db.exec('ALTER TABLE users ADD COLUMN last_seen INTEGER');
+  // 0.15: 서버에 잠깐 보관하는 작은 파일 (파일 내용은 데이터 폴더의 files 안에, 이름은 메시지 번호)
+  db.exec(`CREATE TABLE IF NOT EXISTS stored_files (msg_id INTEGER PRIMARY KEY, size INTEGER NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)`);
   db.exec(`CREATE TABLE IF NOT EXISTS reset_requests (
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, ip TEXT, created INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)`);
   return db;

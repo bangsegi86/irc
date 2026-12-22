@@ -3,7 +3,8 @@
 import readline from 'node:readline';
 import { startServer } from '../src/server.js';
 
-const server = startServer({ port: Number(process.env.PORT || 7192), host: '127.0.0.1', log: { enabled: false } });
+const files = process.env.FILE_DIR ? { dir: process.env.FILE_DIR, maxMB: Number(process.env.FILE_MB) || 10, days: 2 } : {};
+const server = startServer({ port: Number(process.env.PORT || 7192), host: '127.0.0.1', log: { enabled: false }, files });
 const byNick = (nick) => server.admin.users().find((u) => u.nick === nick);
 readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   let out;

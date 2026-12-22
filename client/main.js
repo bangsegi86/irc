@@ -8,6 +8,7 @@ const { randomUUID, createHash } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const net = require('node:net');
 const http = require('node:http');
+const https = require('node:https');
 const APP_VERSION = require('./package.json').version;
 
 // P2P 직접 전송이 같은 공유기 안에서도 잘 연결되도록 내부 IP 숨김(mDNS)을 끈다
@@ -65,6 +66,17 @@ function pastedDir() {
 
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp' };
 const mimeOf = (name) => MIME[path.extname(name).slice(1).toLowerCase()] || 'application/octet-stream';
+
+// 받은 파일 저장 위치: 다운로드\Sarangbang, 같은 이름이 있으면 "이름 (1).확장자"
+async function downloadTarget(name) {
+  const dir = path.join(app.getPath('downloads'), 'Sarangbang');
+  await fsp.mkdir(dir, { recursive: true });
+  const safe = path.basename(String(name)).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'file';
+  const ext = path.extname(safe), base = path.basename(safe, ext);
+  let target = path.join(dir, safe);
+  for (let i = 1; fs.existsSync(target); i++) target = path.join(dir, `${base} (${i})${ext}`);
+  return target;
+}
 
 async function registerFile(filePath) {
   const st = await fsp.stat(filePath);
@@ -294,12 +306,7 @@ function setup() {
   });
 
   ipcMain.handle('file:saveStart', async (_e, name) => {
-    const dir = path.join(app.getPath('downloads'), 'Sarangbang');
-    await fsp.mkdir(dir, { recursive: true });
-    const safe = path.basename(String(name)).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'file';
-    const ext = path.extname(safe), base = path.basename(safe, ext);
-    let target = path.join(dir, safe);
-    for (let i = 1; fs.existsSync(target); i++) target = path.join(dir, `${base} (${i})${ext}`);
+    const target = await downloadTarget(name);
     const handle = nextSave++;
     saves.set(handle, { fh: await fsp.open(target, 'wx'), path: target });
     return handle;
@@ -312,6 +319,71 @@ function setup() {
     saveFileMap();
     return { path: s.path, url: pathToFileURL(s.path).href };
   });
+  // ---- 서버에 잠깐 보관하는 작은 파일: 올리기(보낸 사람) / 받기(받는 사람) ----
+  const fileUrl = (server, msgId) => `${String(server).replace(/^ws/i, 'http').replace(/\/+$/, '')}/files/${Number(msgId)}`;
+  const reqOf = (u) => (u.startsWith('https:') ? https : http);
+  const serverError = (status, text) => {
+    let body = {}; try { body = JSON.parse(text); } catch { /* 글자 응답 */ }
+    return Object.assign(new Error(body.message || `서버가 거절했습니다(${status}).`), { code: body.error || `http_${status}` });
+  };
+  // 결과는 { ok, value } 또는 { ok: false, code, message } 로 돌려준다(창으로 넘어가면 오류 코드가 사라지므로)
+  const result = (fn) => async (...a) => { try { return { ok: true, value: await fn(...a) }; } catch (err) { return { ok: false, code: err.code || 'error', message: err.message }; } };
+  ipcMain.handle('file:upload', result(async (e, { server, token, msgId, fileId }) => {
+    const p = fileMap[fileId];
+    if (!p) throw Object.assign(new Error('이 PC에 원본 파일이 없습니다.'), { code: 'no_local' });
+    const { size } = await fsp.stat(p);
+    const url = fileUrl(server, msgId);
+    return new Promise((resolve, reject) => {
+      const req = reqOf(url).request(url, { method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-length': size, 'content-type': 'application/octet-stream' } }, (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (d) => { text += d; });
+        res.on('end', () => (res.statusCode === 200 ? resolve(JSON.parse(text)) : reject(serverError(res.statusCode, text))));
+      });
+      req.on('error', (err) => reject(Object.assign(new Error(`서버에 올리지 못했습니다: ${err.message}`), { code: 'net' })));
+      let sent = 0, last = 0;
+      const src = fs.createReadStream(p);
+      src.on('data', (chunk) => {
+        sent += chunk.length;
+        if (Date.now() - last > 120 || sent === size) { last = Date.now(); if (!e.sender.isDestroyed()) e.sender.send('file:uploadProgress', { msgId, sent, total: size }); }
+      });
+      src.on('error', (err) => { req.destroy(); reject(Object.assign(new Error(`파일을 읽지 못했습니다: ${err.message}`), { code: 'read' })); });
+      src.pipe(req);
+    });
+  }));
+  ipcMain.handle('file:fetchStored', result(async (e, { server, token, msgId, fileId, name, size }) => {
+    const url = fileUrl(server, msgId);
+    const target = await downloadTarget(name);
+    return new Promise((resolve, reject) => {
+      const req = reqOf(url).get(url, { headers: { authorization: `Bearer ${token}` } }, (res) => {
+        if (res.statusCode !== 200) {
+          let text = ''; res.setEncoding('utf8');
+          res.on('data', (d) => { text += d; });
+          res.on('end', () => reject(serverError(res.statusCode, text)));
+          return;
+        }
+        const total = Number(res.headers['content-length']) || size || 0;
+        const out = fs.createWriteStream(target, { flags: 'wx' });
+        let received = 0, last = 0;
+        const fail = (err) => { out.destroy(); fsp.unlink(target).catch(() => {}); reject(Object.assign(new Error(`받다가 끊겼습니다: ${err.message}`), { code: 'net' })); };
+        res.on('data', (chunk) => {
+          received += chunk.length;
+          if (Date.now() - last > 120) { last = Date.now(); if (!e.sender.isDestroyed()) e.sender.send('file:fetchProgress', { msgId, received, total }); }
+        });
+        res.on('aborted', () => fail(new Error('연결 끊김')));
+        res.on('error', fail);
+        out.on('error', fail);
+        out.on('finish', () => {
+          if (total && received !== total) return fail(new Error('크기가 다름'));
+          fileMap[fileId] = target;
+          saveFileMap();
+          resolve({ path: target, url: pathToFileURL(target).href });
+        });
+        res.pipe(out);
+      });
+      req.on('error', (err) => reject(Object.assign(new Error(`서버에 연결하지 못했습니다: ${err.message}`), { code: 'net' })));
+    });
+  }));
   ipcMain.handle('file:saveAbort', async (_e, handle) => {
     const s = saves.get(handle); if (!s) return;
     saves.delete(handle);

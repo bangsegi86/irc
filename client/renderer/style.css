@@ -467,3 +467,9 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 button.link { display: block; margin: 0 0 0 auto; border: 0; background: none; color: var(--accent-text); padding: 2px 0; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 button.link:hover { color: var(--text); }
 #modalBody .hint { color: var(--dim); font-size: 13px; line-height: 1.6; margin: 4px 0 0; }
+
+/* 0.15 서버 보관 표시 */
+.file .storeTag { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--dim); margin: 4px 0 2px; }
+.file .storeTag svg { flex: none; }
+.file .storeTag.ok { color: var(--accent-text); }
+.file .storeTag.bad { color: var(--bad, #DC2626); }
