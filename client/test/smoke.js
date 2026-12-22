@@ -221,7 +221,7 @@ async function run() {
   assert.equal(await js(win, `document.querySelectorAll('#toolbar [data-size].on').length`), 0, '빈 입력란에서는 크기 버튼이 눌린 상태가 아니어야 함');
   // 4-5. 화면 밝기: 어둡게/밝게 전환이 모든 창에 적용되고, 다시 켜도 유지되도록 저장된다
   step('4-5');
-  for (const [theme, bg] of [['dark', 'rgb(39, 42, 49)'], ['light', 'rgb(255, 255, 255)']]) {
+  for (const [theme, bg] of [['dark', 'rgb(15, 23, 42)'], ['light', 'rgb(255, 255, 255)']]) {
     assert.equal(await js(win, `window.api.setTheme('${theme}')`), theme);
     await until(() => js(win, `getComputedStyle(document.body).backgroundColor === '${bg}'`), `${theme} 모드 색 적용`);
     await sleep(150);
@@ -229,7 +229,7 @@ async function run() {
   }
   assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, 'user', 'settings.json'), 'utf8')).theme, 'light');
   await js(win, `pTheme.value = 'dark'; pTheme.dispatchEvent(new Event('change'))`);
-  await until(() => js(win, `getComputedStyle(document.body).backgroundColor === 'rgb(39, 42, 49)'`), '설정 창의 밝기 선택으로 전환');
+  await until(() => js(win, `getComputedStyle(document.body).backgroundColor === 'rgb(15, 23, 42)'`), '설정 창의 밝기 선택으로 전환');
   await shot(win, 'rich.png');
 
   // 4-6. 서버 주소 변경: 틀린 주소면 안내 후 원래 연결 유지, 맞는 주소면 로그인 유지한 채 옮겨 붙음
@@ -488,7 +488,7 @@ async function run() {
   await js(win, `[...pBgSwatches.children].find((x) => x.textContent === '밤하늘').click()`);
   assert.deepEqual(await js(win, `[getComputedStyle(messages).backgroundColor, messages.classList.contains('pal-dark')]`), ['rgb(29, 42, 63)', true], '어두운 배경 → 밝은 글자');
   await js(win, `pBgColor.value = '#fff4cc'; pBgColor.dispatchEvent(new Event('input'))`);
-  assert.deepEqual(await js(win, `[getComputedStyle(messages).backgroundColor, messages.classList.contains('pal-light'), getComputedStyle(document.querySelector('#messages .msg .text')).color]`), ['rgb(255, 244, 204)', true, 'rgb(29, 33, 38)'], '밝은 배경 → 어두운 글자');
+  await until(() => js(win, `[getComputedStyle(messages).backgroundColor, messages.classList.contains('pal-light'), getComputedStyle(document.querySelector('#messages .msg .text')).color].join('|') === 'rgb(255, 244, 204)|true|rgb(15, 23, 42)'`), '밝은 배경 → 어두운 글자(색 바뀜 효과가 끝난 뒤)');
   const bgFile = path.join(tmp, '배경.png');
   fs.writeFileSync(bgFile, nativeImage.createFromBitmap(Buffer.alloc(64 * 64 * 4, 0x60), { width: 64, height: 64 }).toPNG());
   const keepDialog = dialog.showOpenDialog;

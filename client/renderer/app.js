@@ -515,7 +515,7 @@ function renderSidebar() {
   $('meAvatar').replaceChildren(avatar(state.me, 32));
   $('noticeCount').hidden = $('btnNoticeClear').hidden = !state.notices.length;
   $('noticeCount').textContent = String(state.notices.length);
-  $('noticeList').replaceChildren(...(state.notices.length ? state.notices.map((n) => el('li', { className: 'notice', title: '눌러서 이동', onclick: () => gotoNotice(n) },
+  $('noticeList').replaceChildren(...(state.notices.length ? state.notices.map((n) => el('li', { className: 'notice', title: '눌러서 이동', tabIndex: 0, role: 'button', onclick: () => gotoNotice(n) },
     el('span', { className: 'nIcon' }, icon('bell')),
     el('div', { className: 'nBody' },
       el('div', { className: 'who' }, `${n.from.nick}${n.roomName ? ` · ${n.roomName}` : ''}`),
@@ -531,7 +531,7 @@ function renderSidebar() {
   $('roomList').replaceChildren(...[...state.rooms.values()].sort((a, b) => a.name.localeCompare(b.name, 'ko')).map((r) => {
     const n = state.unread.get(`room:${r.id}`);
     const active = state.current?.type === 'room' && state.current.id === r.id;
-    return el('li', { className: `${active ? 'active' : ''} ${n ? 'unread' : ''}`, title: r.isPublic ? '공개 방' : '비공개 방', onclick: () => openView({ type: 'room', id: r.id }) },
+    return el('li', { className: `${active ? 'active' : ''} ${n ? 'unread' : ''}`, title: r.isPublic ? '공개 방' : '비공개 방', tabIndex: 0, role: 'button', ariaCurrent: active ? 'true' : null, ariaLabel: `${r.name}${n ? `, 안 읽은 메시지 ${n}개` : ''}`, onclick: () => openView({ type: 'room', id: r.id }) },
       icon(r.isPublic ? 'hash' : 'lock'), el('span', { className: 'name' }, r.name), n ? el('span', { className: 'badge' }, String(n)) : null);
   }));
 
@@ -540,7 +540,7 @@ function renderSidebar() {
   $('userList').replaceChildren(...others.map((u) => {
     const n = state.unread.get(`dm:${u.id}`);
     const active = state.current?.type === 'dm' && state.current.id === u.id;
-    return el('li', { className: `${u.online ? 'online' : ''} ${n ? 'unread' : ''} ${active ? 'active' : ''}`, title: '1:1 대화', onclick: () => openDm(u) },
+    return el('li', { className: `${u.online ? 'online' : ''} ${n ? 'unread' : ''} ${active ? 'active' : ''}`, title: '1:1 대화', tabIndex: 0, role: 'button', ariaCurrent: active ? 'true' : null, ariaLabel: `${u.nick} 님과 1:1 대화, ${u.online ? '접속 중' : '자리 비움'}${n ? `, 안 읽은 메시지 ${n}개` : ''}`, onclick: () => openDm(u) },
       avatar(u, 28), el('span', { className: 'name' }, u.nick), n ? el('span', { className: 'badge' }, String(n)) : null, el('span', { className: `dot ${u.online ? 'on' : ''}`, title: u.online ? '접속 중' : '자리 비움' }));
   }));
 }
@@ -696,13 +696,18 @@ const appendMessage = (msg) => { $('messages').append(buildMessage(msg)); state.
 function fixDays() {
   const box = $('messages');
   box.querySelectorAll('.day').forEach((n) => n.remove());
-  let last = null;
+  let last = null, prev = null;
   for (const m of box.querySelectorAll('.msg')) {
     const d = new Date(Number(m.dataset.ts));
-    if (d.toDateString() !== last) {
+    const newDay = d.toDateString() !== last;
+    if (newDay) {
       last = d.toDateString();
       m.before(el('div', { className: 'day' }, d.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' })));
     }
+    // 같은 사람이 5분 안에 이어 보낸 메시지는 이름·사진을 한 번만 보여 준다(답글은 따로)
+    const cont = !newDay && prev && prev.dataset.uid === m.dataset.uid && !m.dataset.reply && Number(m.dataset.ts) - Number(prev.dataset.ts) < 5 * 60 * 1000;
+    m.classList.toggle('cont', !!cont);
+    prev = m;
   }
 }
 
@@ -742,6 +747,8 @@ function buildMessage(msg) {
   node.dataset.msg = msg.id;
   node.dataset.ts = msg.ts;
   node.dataset.uid = msg.from.id;
+  node.dataset.clock = new Date(msg.ts).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }); // 이어 보낸 메시지 옆 짧은 시각
+  if (msg.replyTo) node.dataset.reply = '1';
   const body = el('div', { className: 'body' });
   body.append(el('div', { className: 'head' }, el('span', { className: 'nick' }, msg.from.nick), el('span', { className: 'time', title: fmtTime(msg.ts) }, fmtClock(msg.ts))));
   if (msg.replyTo) {
@@ -1411,6 +1418,7 @@ function wire() {
   window.addEventListener('offline', () => { if (state.loggedIn && !connected()) showConnProblem(); });
   $('fUrl').addEventListener('input', stopLoginRetry); // 주소를 고치기 시작하면 자동 재시도를 멈춘다
   document.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('li[role="button"]')) { e.preventDefault(); e.target.click(); return; }
     if (e.key === 'F1') { e.preventDefault(); openHelp(); return; }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f' && state.current && !$('app').hidden) { e.preventDefault(); openSearch(); return; }
     if (e.key === 'Escape') {
