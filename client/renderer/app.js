@@ -32,6 +32,7 @@ const state = {
   fileStore: null,          // 서버의 작은 파일 보관 정책 { maxBytes, days } (끄면 null)
   fileMsgs: new Map(),      // 메시지 ID -> 파일 메시지(보관 정보가 바뀌면 다시 그린다)
   uploads: new Map(),       // 서버에 올리는 중: 메시지 ID -> { sent, total } | { error }
+  saveAfter: new Set(),     // 다 받으면 다운로드 폴더에도 저장할 사진(메시지 ID)
   fetching: new Set(),      // 서버에서 받는 중인 메시지 ID
 };
 
@@ -794,6 +795,69 @@ function fixDays() {
     m.classList.toggle('cont', !!cont);
     prev = m;
   }
+  gatherAlbums();
+}
+
+// 한 번에 올린 사진들을 첫 메시지 자리에 모아 보여 준다(나머지 메시지는 숨김)
+const ALBUM_SHOW = 10;
+function gatherAlbums() {
+  let head = null, before = null;
+  const albums = new Map(); // 첫 메시지 -> 사진 상자들
+  for (const m of $('messages').querySelectorAll('.msg')) {
+    const joins = head && m.dataset.album && m.dataset.album === head.dataset.album && m.dataset.uid === head.dataset.uid && m.previousElementSibling === before;
+    if (!joins) head = m.dataset.album ? m : null;
+    m.classList.toggle('albumRest', !!joins);
+    if (head) albums.set(head, [...(albums.get(head) || []), state.fileBoxes.get(Number(m.dataset.msg))]);
+    before = m;
+  }
+  for (const [m, boxes] of albums) {
+    const grid = m.querySelector('.album'), bar = m.querySelector('.albumBar'), many = boxes.length > 1;
+    if (boxes.length !== grid.children.length || boxes.some((b, i) => b !== grid.children[i])) grid.replaceChildren(...boxes);
+    grid.classList.toggle('many', many);
+    boxes.forEach((b, i) => {
+      b.classList.toggle('over', i >= ALBUM_SHOW);
+      if (i === ALBUM_SHOW - 1 && boxes.length > ALBUM_SHOW) b.dataset.more = `+${boxes.length - ALBUM_SHOW}`; else delete b.dataset.more;
+    });
+    bar.hidden = !many;
+    if (many && bar.dataset.count !== String(boxes.length)) {
+      bar.dataset.count = boxes.length;
+      bar.replaceChildren(el('span', {}, `사진 ${boxes.length}장`), el('button', { type: 'button', onclick: () => saveBoxes([...grid.children]) }, icon('again', 15), '모두 다운로드'));
+    }
+  }
+}
+
+// 사진 저장: 이미 받아 둔 것은 바로 저장하고, 아직 못 받은 것은 받아서 저장한다
+async function saveBoxes(boxes) {
+  const have = boxes.filter((b) => b.photo), missing = boxes.filter((b) => !b.photo);
+  let waiting = 0;
+  for (const b of missing) {
+    const id = [...state.fileBoxes].find(([, x]) => x === b)?.[0], msg = state.fileMsgs.get(id);
+    if (!msg) continue;
+    waiting++;
+    if (state.fetching.has(id) || [...state.incoming.values()].some((t) => t.msg.id === id)) state.saveAfter.add(id);
+    else download(msg, b, false); // 직접 누른 받기는 바로 다운로드 폴더로
+  }
+  await savePhotos(have.map((b) => b.photo.msg), waiting);
+}
+async function savePhotos(msgs, waiting = 0) {
+  const r = msgs.length ? await window.api.savePhotos(msgs.map((m) => ({ fileId: m.file.fileId, name: m.file.name }))) : { saved: 0, already: 0, failed: 0 };
+  const done = r.saved + r.already;
+  const parts = [];
+  if (r.saved) parts.push(done === 1 ? `저장했습니다: ${r.name}` : `사진 ${r.saved}장을 저장했습니다`);
+  if (r.already) parts.push(done === 1 ? '이미 저장한 사진입니다' : `${r.already}장은 이미 저장되어 있습니다`);
+  if (r.failed) parts.push(`${r.failed}장은 저장하지 못했습니다`);
+  if (waiting) parts.push(`${waiting}장은 받는 중입니다`);
+  showSaved(parts.join(' · '), done > 0, r.failed > 0);
+}
+let savedTimer = null;
+function showSaved(text, canOpen, bad) {
+  if (!text) return;
+  $('saveText').textContent = text;
+  $('btnShowSaved').hidden = !canOpen;
+  $('saveToast').classList.toggle('bad', !!bad);
+  $('saveToast').hidden = false;
+  clearTimeout(savedTimer);
+  savedTimer = setTimeout(() => { $('saveToast').hidden = true; }, 6000);
 }
 
 // 읽지 않은 메시지 앞에 '여기부터 새 메시지' 줄
@@ -810,7 +874,8 @@ function markNew(count) {
 }
 
 function flashMessage(id) {
-  const node = document.querySelector(`[data-msg="${id}"]`);
+  let node = document.querySelector(`[data-msg="${id}"]`);
+  while (node?.classList.contains('albumRest')) node = node.previousElementSibling; // 묶음 사진은 묶음 자리로
   if (!node) return;
   node.scrollIntoView({ block: 'center' });
   node.classList.add('flash');
@@ -859,7 +924,8 @@ function buildMessage(msg) {
     const box = el('div', { className: 'file' });
     state.fileBoxes.set(msg.id, box);
     state.fileMsgs.set(msg.id, msg);
-    body.append(box);
+    if (msg.file.group) { node.dataset.album = msg.file.group; body.append(el('div', { className: 'album' }, box), el('div', { className: 'albumBar', hidden: true })); }
+    else body.append(box);
     renderFile(msg, box, true);
   }
   node.append(avatar(msg.from), body, el('button', { className: 'replyBtn', onclick: () => setReply(msg) }, '답글'));
@@ -900,9 +966,17 @@ async function sendMessage(body) {
   return msg;
 }
 
+// 사진을 두 장 이상 한꺼번에 올리면 같은 묶음 번호를 붙여 대화창에서 한 덩어리로 보이게 한다
+const isPhotoFile = (f) => f?.mime?.startsWith('image/');
+function groupPhotos(files) {
+  const photos = files.filter(isPhotoFile), rest = files.filter((f) => f && !isPhotoFile(f));
+  if (photos.length < 2) return files.filter(Boolean);
+  const group = crypto.randomUUID();
+  return [...photos.map((f) => ({ ...f, group })), ...rest];
+}
+
 async function sendFiles(files) {
-  for (const file of files) {
-    if (!file) continue;
+  for (const file of groupPhotos(files)) {
     try { await sendMessage({ file }); }
     catch (e) { window.api.notify('파일 전송 실패', e.message); }
   }
@@ -939,15 +1013,17 @@ async function sendPasted() {
   const items = state.pasted;
   state.pasted = []; // 두 번 눌러도 한 번만 보낸다
   renderPasted();
+  const metas = [];
   for (const { file, url } of items) {
     try {
       // 탐색기에서 복사한 파일은 그 파일을 그대로, 캡처 화면처럼 파일이 없는 이미지는 이 PC에 저장한 뒤 보낸다
       const meta = window.api.pathOf(file) ? await window.api.registerDropped(file) : await window.api.savePasted(new Uint8Array(await file.arrayBuffer()), file.type);
       if (!meta) throw new Error('이미지를 저장하지 못했습니다. (지원 형식: PNG, JPG, GIF, WEBP, BMP · 50MB 이하)');
-      await sendMessage({ file: meta });
+      metas.push(meta);
     } catch (e) { window.api.notify('이미지 전송 실패', e.message); }
     URL.revokeObjectURL(url);
   }
+  await sendFiles(metas);
   Editor.focus();
 }
 
@@ -1177,7 +1253,9 @@ async function renderFile(msg, box, allowAuto) {
   if (photo) {
     const thumb = el('button', { type: 'button', className: 'photoBtn', ariaLabel: `사진 크게 보기: ${f.name}`, title: `${f.name} · ${fmtSize(f.size)}`, onclick: () => openViewer(box) },
       el('img', { src: local.url, alt: f.name, onload: keepBottom, onerror: () => { msg.noPreview = true; renderFile(msg, box, false); } })); // 못 여는 형식은 일반 파일 카드로
-    box.replaceChildren(thumb, ...(tag && !storedValid(f) ? [tag] : []));
+    const save = el('button', { type: 'button', className: 'photoSave', ariaLabel: `다운로드: ${f.name}`, title: '다운로드', onclick: () => savePhotos([msg]) }, icon('again', 15));
+    box.replaceChildren(thumb, save, ...(tag && !storedValid(f) ? [tag] : []));
+    if (state.saveAfter.delete(msg.id)) savePhotos([msg]); // '모두 다운로드'를 눌렀을 때 받는 중이던 사진
     return;
   }
 
@@ -1214,6 +1292,8 @@ function openViewer(box) {
   view.back = document.activeElement;
   $('viewer').hidden = false;
   $('app').inert = true;
+  $('viewerStrip').hidden = view.list.length < 2;
+  $('viewerStrip').replaceChildren(...view.list.map((p, i) => el('button', { type: 'button', title: p.msg.file.name, ariaLabel: `${i + 1}번째 사진: ${p.msg.file.name}`, onclick: () => { view.at = i; showPhoto(); } }, el('img', { src: p.url, alt: '', draggable: false }))));
   showPhoto();
   $('vClose').focus({ focusVisible: false });
 }
@@ -1229,10 +1309,10 @@ function showPhoto() {
   const { msg, url } = view.list[view.at];
   const f = msg.file, img = $('viewerImg');
   $('viewerName').textContent = $('viewerName').title = f.name;
-  $('viewerMeta').textContent = [msg.from.nick, fmtTime(msg.ts), fmtSize(f.size)].join(' · ');
-  $('viewerNote').hidden = true;
+  $('viewerMeta').textContent = [...(view.list.length > 1 ? [`${view.at + 1} / ${view.list.length}`] : []), msg.from.nick, fmtTime(msg.ts), fmtSize(f.size)].join(' · ');
   $('vPrev').hidden = view.at === 0;
   $('vNext').hidden = view.at === view.list.length - 1;
+  [...$('viewerStrip').children].forEach((b, i) => { b.classList.toggle('on', i === view.at); b.ariaCurrent = i === view.at ? 'true' : null; if (i === view.at) b.scrollIntoView({ inline: 'center', block: 'nearest' }); });
   img.alt = f.name;
   img.style.visibility = 'hidden';
   img.onload = () => { img.style.visibility = ''; fitPhoto(); };
@@ -1268,13 +1348,10 @@ function toggleActual(cx = 0, cy = 0) {
   const fit = fitScale();
   if (Math.abs(view.scale - fit) > 0.001) fitPhoto(); else setZoom(fit < 1 ? 1 : 2, cx, cy);
 }
-async function savePhoto() {
+async function savePhotoAs() {
   const { msg } = view.list[view.at];
   const r = await window.api.saveCopy(msg.file.fileId, msg.file.name);
-  if (!r) return; // 취소
-  $('viewerNote').hidden = false;
-  $('viewerNote').classList.toggle('bad', !r.ok);
-  $('viewerNote').textContent = r.ok ? `저장했습니다: ${r.name}` : r.message;
+  if (r) showSaved(r.ok ? `저장했습니다: ${r.name}` : r.message, r.ok, !r.ok); // null = 취소
 }
 function initViewer() {
   const st = $('viewerStage');
@@ -1285,8 +1362,9 @@ function initViewer() {
   $('vClose').onclick = closeViewer;
   $('vPrev').onclick = () => stepPhoto(-1);
   $('vNext').onclick = () => stepPhoto(1);
-  $('vSave').onclick = savePhoto;
-  $('vFolder').onclick = () => window.api.showFile(view.list[view.at].msg.file.fileId);
+  $('vSave').onclick = () => savePhotos([view.list[view.at].msg]);
+  $('vSaveAs').onclick = savePhotoAs;
+  $('btnShowSaved').onclick = () => window.api.showSaved();
   st.addEventListener('wheel', (e) => { e.preventDefault(); setZoom(view.scale * Math.exp(-Math.max(-150, Math.min(150, e.deltaY)) * 0.0018), ...fromCenter(e)); }, { passive: false });
   $('viewerImg').ondblclick = (e) => toggleActual(...fromCenter(e));
   let drag = null;
@@ -1354,12 +1432,12 @@ async function uploadStored(msg) {
 }
 
 // 서버에 보관된 파일 받기. 보관이 끝났으면 false → 보낸 사람 PC에서 받기로 넘어간다
-async function downloadStored(msg, box, quiet) {
+async function downloadStored(msg, box, quiet, cache = quiet) {
   state.fetching.add(msg.id);
   showProgress(box, 0);
   setStatus(box, '서버에서 받는 중…');
   try {
-    unwrap(await window.api.fetchStored({ ...auth(), msgId: msg.id, fileId: msg.file.fileId, name: msg.file.name, size: msg.file.size }));
+    unwrap(await window.api.fetchStored({ ...auth(), msgId: msg.id, fileId: msg.file.fileId, name: msg.file.name, size: msg.file.size, cache: !!cache }));
     state.stats.stored++;
     return true;
   } catch (e) {
@@ -1397,6 +1475,7 @@ function setStatus(box, text, bad) {
 }
 
 // ---------------- 파일: 받기 ----------------
+// quiet: 대화창에 보여 주려고 저절로 받는 사진 → 다운로드 폴더가 아니라 안쪽 임시 폴더로
 async function download(msg, box, quiet) {
   if (state.fetching.has(msg.id) || [...state.incoming.values()].some((t) => t.msg.id === msg.id)) return;
   // 보낸 사람이 켜져 있으면 그 PC에서 직접(서버 부담 적음), 없으면 서버에 보관된 것을 받는다
@@ -1404,10 +1483,10 @@ async function download(msg, box, quiet) {
   if (storedValid(msg.file) && !senderOnline && await downloadStored(msg, box, quiet)) return;
   showProgress(box, 0);
   setStatus(box, '보낸 사람 PC에 요청하는 중…');
-  const handle = await window.api.saveStart(msg.file.name);
+  const handle = await window.api.saveStart(msg.file.name, !!quiet);
   try {
     const { transferId } = await request('file.request', { msgId: msg.id, p2p: !!window.RTCPeerConnection });
-    state.incoming.set(transferId, { msg, handle, received: 0, chain: Promise.resolve(), sig: Promise.resolve(), pc: null, direct: false });
+    state.incoming.set(transferId, { msg, handle, cache: !!quiet, received: 0, chain: Promise.resolve(), sig: Promise.resolve(), pc: null, direct: false });
   } catch (e) {
     await window.api.saveAbort(handle);
     if (storedValid(msg.file) && await downloadStored(msg, box, quiet)) return; // 보낸 사람 쪽이 안 되면 서버 보관본으로
@@ -1573,7 +1652,7 @@ async function failIncoming(transferId, reason) {
   await window.api.saveAbort(tr.handle);
   const box = state.fileBoxes.get(tr.msg.id);
   const msg = state.fileMsgs.get(tr.msg.id) || tr.msg;
-  if (box && storedValid(msg.file) && await downloadStored(msg, box, false)) return; // 보낸 사람이 중간에 나갔으면 서버 보관본으로
+  if (box && storedValid(msg.file) && await downloadStored(msg, box, false, tr.cache)) return; // 보낸 사람이 중간에 나갔으면 서버 보관본으로
   if (box) { await renderFile(tr.msg, box, false); setStatus(box, reason || '전송에 실패했습니다.', true); }
 }
 

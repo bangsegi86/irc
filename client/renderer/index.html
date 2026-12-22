@@ -144,15 +144,16 @@
         <button type="button" id="vPct" title="실제 크기 / 화면에 맞추기 ( 0 )">100%</button>
         <button type="button" id="vIn" aria-label="확대" title="확대 ( + )">+</button>
       </div>
-      <button type="button" id="vFolder">폴더 보기</button>
+      <button type="button" id="vSaveAs">다른 위치에 저장</button>
       <button type="button" id="vSave" class="primary">다운로드</button>
       <button type="button" id="vClose" aria-label="닫기" title="닫기 (Esc)">✕</button>
     </div>
     <div id="viewerStage"><img id="viewerImg" alt="" draggable="false"></div>
     <button type="button" id="vPrev" class="vNav" aria-label="이전 사진" title="이전 사진 (←)">‹</button>
     <button type="button" id="vNext" class="vNav" aria-label="다음 사진" title="다음 사진 (→)">›</button>
-    <p id="viewerNote" role="status" hidden></p>
+    <div id="viewerStrip" hidden></div>
   </div>
+  <div id="saveToast" role="status" hidden><span id="saveText"></span><button type="button" id="btnShowSaved">폴더 열기</button></div>
 
   <div id="modal" class="center overlay" hidden>
     <form id="modalForm" class="card">
@@ -239,8 +240,9 @@
           <section id="h-file"><h4>파일과 이미지</h4>
             <ul>
               <li><b>보내기</b>: 입력란 위 클립 버튼, 또는 파일을 대화창에 끌어다 놓습니다. 캡처한 화면은 <kbd>Ctrl</kbd>+<kbd>V</kbd>로 붙이면 미리보기가 뜨고 <b>전송</b>을 누르면 갑니다.</li>
-              <li><b>받기</b>: 파일 카드의 <b>받기</b>. 사진은 자동으로 받아서 작게 보여 줍니다. 받는 동안 진행 막대가 보입니다.</li>
-              <li><b>사진 미리보기</b>: 작은 사진을 누르면 크게 뜹니다. 마우스 휠이나 <b>+ −</b>로 확대·축소, 끌어서 이동, 두 번 눌러 실제 크기로 봅니다. <kbd>←</kbd> <kbd>→</kbd>는 앞뒤 사진입니다. <b>다운로드</b>를 누르면 원하는 곳에 저장합니다.</li>
+              <li><b>받기</b>: 파일 카드의 <b>받기</b>. 사진은 저절로 작게 보이지만, <b>다운로드</b>를 누르기 전에는 다운로드 폴더에 저장되지 않습니다. 받는 동안 진행 막대가 보입니다.</li>
+              <li><b>사진 미리보기</b>: 작은 사진을 누르면 크게 뜹니다. 마우스 휠이나 <b>+ −</b>로 확대·축소, 끌어서 이동, 두 번 눌러 실제 크기로 봅니다. <kbd>←</kbd> <kbd>→</kbd>나 아래쪽 작은 사진으로 다른 사진을 봅니다.</li>
+              <li><b>사진 저장</b>: 대화창 사진 모서리의 화살표나 미리보기의 <b>다운로드</b>를 누릅니다. 한 번에 올린 사진 여러 장은 묶여서 보이고, 아래 <b>모두 다운로드</b>로 한꺼번에 저장합니다. 미리보기의 <b>다른 위치에 저장</b>은 저장할 곳을 고릅니다.</li>
               <li><b>다시 받기</b>: 이미 받은 파일도(사진 제외) 카드 오른쪽의 <b>다시 받기</b>(아래 화살표 모양)로 한 번 더 받을 수 있습니다(지운 경우 등).</li>
               <li>받은 파일은 <code>다운로드\Sarangbang</code> 폴더에 저장됩니다. 카드 오른쪽의 <b>폴더 보기</b>(폴더 모양)로 바로 열 수 있습니다.</li>
               <li><b>작은 파일은 서버에 잠깐 보관</b>: 서버가 허용한 크기(보통 10MB) 이하 파일은 보내면 서버에도 맡겨집니다. 카드에 <b>"12월 25일 0시까지 보관"</b>처럼 보이는 동안은 보낸 사람이 꺼져 있어도 받을 수 있습니다. 보관은 보낸 날짜에서 이틀 뒤 0시에 끝납니다(서버 설정에 따라 다를 수 있음).</li>

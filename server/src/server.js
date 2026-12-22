@@ -461,7 +461,8 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
       if (m.file) {
         const size = Number(m.file.size);
         if (!m.file.fileId || !m.file.name || !Number.isFinite(size) || size < 0) fail('bad_file', '파일 정보가 올바르지 않습니다.');
-        file = JSON.stringify({ fileId: String(m.file.fileId).slice(0, 64), name: String(m.file.name).slice(0, 255), size, mime: String(m.file.mime || '').slice(0, 100) });
+        file = JSON.stringify({ fileId: String(m.file.fileId).slice(0, 64), name: String(m.file.name).slice(0, 255), size, mime: String(m.file.mime || '').slice(0, 100),
+          ...(/^[\w-]{1,64}$/.test(m.file.group ?? '') ? { group: m.file.group } : {}) }); // group: 한 번에 올린 사진 묶음
       }
       if (!text.trim() && !file) fail('empty', '빈 메시지는 보낼 수 없습니다.');
 

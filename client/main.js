@@ -78,6 +78,30 @@ async function downloadTarget(name) {
   return target;
 }
 
+// 대화창에 보여 주려고 저절로 받은 사진: 다운로드 폴더가 아니라 프로그램 안쪽 임시 폴더에 둔다.
+// 전체가 500MB를 넘으면 오래된 것부터 지운다(지워진 사진은 그 대화를 열 때 다시 받는다).
+const PHOTO_CACHE_MAX = 500 * 1024 * 1024;
+const photoCacheDir = () => path.join(app.getPath('userData'), 'photo-cache');
+async function photoCacheTarget(name) {
+  await fsp.mkdir(photoCacheDir(), { recursive: true });
+  const ext = path.extname(path.basename(String(name)));
+  return path.join(photoCacheDir(), `${randomUUID()}${/^\.[a-z0-9]{1,8}$/i.test(ext) ? ext : ''}`);
+}
+async function prunePhotoCache() {
+  try {
+    const files = [];
+    for (const n of await fsp.readdir(photoCacheDir())) {
+      const p = path.join(photoCacheDir(), n), st = await fsp.stat(p).catch(() => null);
+      if (st?.isFile()) files.push({ p, size: st.size, at: st.mtimeMs });
+    }
+    let total = files.reduce((a, f) => a + f.size, 0);
+    for (const f of files.sort((a, b) => a.at - b.at)) {
+      if (total <= PHOTO_CACHE_MAX) break;
+      await fsp.unlink(f.p).then(() => { total -= f.size; }, () => {});
+    }
+  } catch { /* 폴더가 아직 없음 */ }
+}
+
 async function registerFile(filePath) {
   const st = await fsp.stat(filePath);
   if (!st.isFile()) return null;
@@ -305,8 +329,8 @@ function setup() {
     } finally { await fh.close(); }
   });
 
-  ipcMain.handle('file:saveStart', async (_e, name) => {
-    const target = await downloadTarget(name);
+  ipcMain.handle('file:saveStart', async (_e, name, cache) => {
+    const target = await (cache ? photoCacheTarget(name) : downloadTarget(name));
     const handle = nextSave++;
     saves.set(handle, { fh: await fsp.open(target, 'wx'), path: target });
     return handle;
@@ -317,6 +341,7 @@ function setup() {
     await s.fh.close();
     fileMap[fileId] = s.path;
     saveFileMap();
+    if (path.dirname(s.path) === photoCacheDir()) prunePhotoCache();
     return { path: s.path, url: pathToFileURL(s.path).href };
   });
   // ---- 서버에 잠깐 보관하는 작은 파일: 올리기(보낸 사람) / 받기(받는 사람) ----
@@ -351,9 +376,9 @@ function setup() {
       src.pipe(req);
     });
   }));
-  ipcMain.handle('file:fetchStored', result(async (e, { server, token, msgId, fileId, name, size }) => {
+  ipcMain.handle('file:fetchStored', result(async (e, { server, token, msgId, fileId, name, size, cache }) => {
     const url = fileUrl(server, msgId);
-    const target = await downloadTarget(name);
+    const target = await (cache ? photoCacheTarget(name) : downloadTarget(name));
     return new Promise((resolve, reject) => {
       const req = reqOf(url).get(url, { headers: { authorization: `Bearer ${token}` } }, (res) => {
         if (res.statusCode !== 200) {
@@ -377,6 +402,7 @@ function setup() {
           if (total && received !== total) return fail(new Error('크기가 다름'));
           fileMap[fileId] = target;
           saveFileMap();
+          if (cache) prunePhotoCache();
           resolve({ path: target, url: pathToFileURL(target).href });
         });
         res.pipe(out);
@@ -437,7 +463,31 @@ function setup() {
   ipcMain.handle('pasted:openFolder', () => shell.openPath(pastedDir()));
   ipcMain.handle('pasted:dir', () => pastedDir());
   ipcMain.handle('file:open', (_e, fileId) => fileMap[fileId] && shell.openPath(fileMap[fileId]));
-  // 사진 미리보기의 '다운로드': 저장할 곳을 골라 복사한다. 취소하면 null
+  // 사진 다운로드(한 장 또는 여러 장): 다운로드\Sarangbang 에 저장. 이미 저장한 사진은 또 만들지 않는다
+  const savedPhotos = new Map(); // fileId -> 저장한 위치
+  let lastSaved = null;
+  ipcMain.handle('file:savePhotos', async (_e, items) => {
+    const out = { saved: 0, already: 0, failed: 0, name: '' };
+    for (const { fileId, name } of items) {
+      const src = fileMap[fileId];
+      let to = savedPhotos.get(fileId);
+      if (src && path.dirname(src) === path.join(app.getPath('downloads'), 'Sarangbang')) to = src;
+      try {
+        if (to && fs.existsSync(to)) out.already++;
+        else {
+          to = await downloadTarget(name);
+          await fsp.copyFile(src, to, fs.constants.COPYFILE_EXCL);
+          savedPhotos.set(fileId, to);
+          out.saved++;
+        }
+        lastSaved = to;
+        out.name = path.basename(to);
+      } catch { out.failed++; }
+    }
+    return out;
+  });
+  ipcMain.handle('file:showSaved', () => { if (lastSaved) shell.showItemInFolder(lastSaved); });
+  // 사진 미리보기의 '다른 위치에 저장': 저장할 곳을 골라 복사한다. 취소하면 null
   ipcMain.handle('file:saveCopy', async (e, fileId, name) => {
     const src = fileMap[fileId];
     if (!src || !fs.existsSync(src)) return { ok: false, message: '이 PC에 사진 파일이 없습니다. 대화창에서 다시 받아 주세요.' };
@@ -446,6 +496,7 @@ function setup() {
     if (r.canceled || !r.filePath) return null;
     try {
       if (path.resolve(r.filePath) !== path.resolve(src)) await fsp.copyFile(src, r.filePath);
+      lastSaved = r.filePath;
       return { ok: true, name: path.basename(r.filePath) };
     } catch (err) { return { ok: false, message: `저장하지 못했습니다: ${err.message}` }; }
   });
