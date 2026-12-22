@@ -49,7 +49,7 @@ async function run() {
   const win = await until(() => BrowserWindow.getAllWindows()[0], '창 생성');
   const js = (code) => win.webContents.executeJavaScript(code, true);
   const shot = async (name) => { await sleep(400); fs.writeFileSync(path.join(shots, name), (await win.capturePage()).toPNG()); };
-  const card = (name) => `[...document.querySelectorAll('#messages .file')].find((b) => b.querySelector('.fname span:not(.ic)')?.textContent === ${JSON.stringify(name)})`;
+  const card = (name) => `[...document.querySelectorAll('#messages .file')].find((b) => b.querySelector('.fname span:not(.ic)')?.textContent === ${JSON.stringify(name)} || b.querySelector('.photoBtn img')?.alt === ${JSON.stringify(name)})`;
 
   const p = peer(); await p.open;
   const pr = await p.req('register', { nick: '맡기는사람', password: 'pass1234' });
@@ -122,11 +122,62 @@ async function run() {
   p3.ws.close();
   await until(() => js(`${card(long)}?.querySelector('img')?.naturalWidth === ${W}`), '큰 사진 표시', 40000);
   const im = await js(`(() => { const r = ${card(long)}.querySelector('img').getBoundingClientRect(); return [r.width, r.height]; })()`);
-  assert.ok(im[0] <= 280 && im[1] <= 180, `사진 크기 ${im}`);
+  assert.ok(im[0] <= 120 && im[1] <= 80, `사진 크기 ${im}`);
   assert.ok(await js(`messages.scrollWidth <= messages.clientWidth`), '옆으로 넘치지 않음');
   await js(`document.querySelector('#messages').scrollTop = 1e9`);
   await js(`window.api.setTheme('light')`); await shot('client-stored.png');
   await js(`window.api.setTheme('dark')`); await shot('client-stored-dark.png');
+
+  // 4. 사진 미리보기: 열기 → 확대(휠·버튼) → 끌기 → 이전 사진 → 다운로드 → Esc
+  step('4');
+  await js(`${card(long)}.querySelector('.photoBtn').click()`);
+  await until(() => js(`!viewer.hidden && viewerImg.naturalWidth === ${W} && viewerImg.style.visibility === '' && vPct.textContent !== '100%'`), '미리보기, 화면에 맞춤');
+  const pct = () => js(`parseInt(vPct.textContent)`);
+  const fit = await pct();
+  assert.ok(await js(`(() => { const a = viewerImg.getBoundingClientRect(), b = viewerStage.getBoundingClientRect(); return a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom; })()`), '처음에는 전체가 보임');
+  await shot('viewer.png');
+  await js(`vIn.click()`); assert.ok(await pct() > fit, '확대 버튼');
+  await js(`vOut.click()`); assert.equal(await pct(), fit, '축소 버튼');
+  // 휠: 마우스가 가리키는 자리가 그대로 있어야 함
+  const size = win.getContentSize(), mx = Math.round(size[0] * 0.6), my = Math.round(size[1] * 0.6);
+  const under = () => js(`(() => { const r = viewerImg.getBoundingClientRect(); return [(${mx} - r.left) / r.width, (${my} - r.top) / r.height]; })()`);
+  const u0 = await under();
+  await js(`for (let i = 0; i < 4; i++) viewerStage.dispatchEvent(new WheelEvent('wheel', { deltaY: -150, clientX: ${mx}, clientY: ${my}, cancelable: true }))`);
+  const u1 = await under();
+  assert.ok(await pct() > fit * 2, '휠로 확대');
+  assert.ok(Math.abs(u0[0] - u1[0]) < 0.01 && Math.abs(u0[1] - u1[1]) < 0.01, `가리킨 자리 유지 ${u0} ${u1}`);
+  await shot('viewer-zoom.png');
+  // 실제 마우스 끌기
+  const left0 = await js(`viewerImg.getBoundingClientRect().left`);
+  const mouse = (type, x, y) => win.webContents.sendInputEvent({ type, x, y, button: 'left', clickCount: 1 });
+  mouse('mouseDown', mx, my); mouse('mouseMove', mx + 30, my + 10); mouse('mouseMove', mx + 60, my + 20); mouse('mouseUp', mx + 60, my + 20);
+  await until(() => js(`Math.abs(viewerImg.getBoundingClientRect().left - ${left0} - 60) < 2`), '끌어서 이동');
+  assert.equal(await js(`viewer.hidden`), false, '끌기로 닫히지 않음');
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: '0' });
+  await until(async () => (await pct()) === fit, '0 키로 화면에 맞춤');
+  // 다운로드(저장할 곳 고르기)
+  const saved = path.join(tmp, '내가 고른 이름.png');
+  let asked = null;
+  dialog.showSaveDialog = async (_w, o) => { asked = o.defaultPath; return { canceled: false, filePath: saved }; };
+  await js(`vSave.click()`);
+  await until(() => js(`viewerNote.textContent === '저장했습니다: 내가 고른 이름.png'`), '저장 안내');
+  assert.equal(path.basename(asked), long);
+  assert.ok(fs.readFileSync(saved).equals(bigPng), '저장한 사진이 원본과 같음');
+  // 이전 사진, Esc
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Left' });
+  await until(() => js(`viewerName.textContent === '스크린샷.png' && vPrev.hidden && !vNext.hidden`), '이전 사진');
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  await until(() => js(`viewer.hidden && !document.getElementById('app').inert`), 'Esc로 닫힘');
+  // 바깥을 누르면 닫힘
+  await js(`${card('스크린샷.png')}.querySelector('.photoBtn').click()`);
+  await until(() => js(`!viewer.hidden && viewerImg.style.visibility === ''`), '다시 열림');
+  mouse('mouseDown', 120, size[1] - 60); mouse('mouseUp', 120, size[1] - 60);
+  await until(() => js(`viewer.hidden`), '바깥을 눌러 닫힘');
+
+  // 5. 문서 '다시 받기'(보낸 사람이 없으므로 서버에서)
+  step('5');
+  await js(`[...${card('계약서.pdf')}.querySelectorAll('.row button')].find((b) => b.ariaLabel === '다시 받기').click()`);
+  await until(() => fs.existsSync(path.join(tmp, 'downloads', 'Sarangbang', '계약서 (1).pdf')), '다시 받기');
 
   console.log(`STORE_OK shots=${shots}`);
 }
