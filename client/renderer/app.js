@@ -179,6 +179,7 @@ async function reconnect() {
     await enter(await request('login', { token: localStorage.getItem('sb.token') }));
   } catch (e) {
     if (e.code === 'bad_token') return logout();
+    if (e.code === 'suspended') return kicked('suspended');
     if (connected()) { const ws = state.ws; state.ws = null; ws.close(); }
     await diagnoseNow();
     showConnProblem();
@@ -355,14 +356,74 @@ async function tryResume() {
     await enter(await request('login', { token }));
   } catch (e) {
     state.ws?.close();
-    if (e.code === 'bad_token') { stopLoginRetry(); $('loginConn').hidden = true; $('loginError').textContent = '로그인이 만료되었습니다. 닉네임과 비밀번호로 로그인해 주세요.'; return; }
+    if (e.code === 'bad_token' || e.code === 'suspended') { stopLoginRetry(); $('loginConn').hidden = true; $('loginError').textContent = e.code === 'suspended' ? KICKED.suspended : '로그인이 만료되었습니다. 닉네임과 비밀번호로 로그인해 주세요.'; return; }
     await showLoginConnProblem(url);
     scheduleLoginRetry();
   }
 }
 
+// 관리자가 계정을 정리했을 때: 로그인 화면으로 돌아가 이유를 알려 준다
+const KICKED = {
+  reset: '관리자가 비밀번호를 초기화했습니다. 관리자에게 받은 임시 비밀번호로 다시 로그인해 주세요.',
+  suspended: '관리자가 이 계정을 정지했습니다. 서버 관리자에게 문의해 주세요.',
+  logout: '관리자가 로그아웃시켰습니다. 다시 로그인해 주세요.',
+};
+function kicked(reason) {
+  logout();
+  $('loginConn').hidden = true;
+  $('loginError').textContent = KICKED[reason] || KICKED.logout;
+  if (reason === 'reset') { $('fPass').value = ''; $('fPass').focus(); }
+}
+
+// 로그인 화면: 비밀번호를 잊었을 때 관리자에게 재설정 요청
+function forgotPassword() {
+  ask({
+    title: '비밀번호를 잊으셨나요?', okLabel: '요청 보내기',
+    fields: [{ key: 'nick', label: '닉네임', value: $('fNick').value.trim() }],
+    body: el('p', { className: 'hint' }, '서버 관리자에게 비밀번호 재설정을 요청합니다. 관리자가 임시 비밀번호를 알려 주면 그걸로 로그인하세요. 로그인하면 바로 새 비밀번호를 정하게 됩니다.'),
+    onSubmit: async (v) => {
+      if (!v.nick) throw new Error('닉네임을 입력해 주세요.');
+      const url = normalizeUrl($('fUrl').value);
+      try {
+        await connect(url);
+        await request('password.forgot', { nick: v.nick });
+      } catch (e) {
+        throw new Error(e.kind === 'conn' ? '서버에 연결할 수 없습니다. 위의 서버 주소를 확인하거나 서버가 켜질 때 다시 시도해 주세요.' : e.message);
+      } finally { const ws = state.ws; state.ws = null; ws?.close(); }
+      $('fNick').value = v.nick;
+      $('loginError').textContent = '';
+      ask({ title: '요청을 보냈습니다', body: el('p', {}, '서버 관리자가 확인하면 임시 비밀번호를 알려 줍니다. 받은 임시 비밀번호로 로그인해 주세요.') });
+      throw Object.assign(new Error(''), { keepOpen: true });
+    },
+  });
+}
+
+// 비밀번호 바꾸기(임시 비밀번호로 들어왔을 때는 지금 비밀번호를 묻지 않고, 닫을 수도 없다)
+function changePassword({ forced = false } = {}) {
+  ask({
+    title: forced ? '새 비밀번호를 정해 주세요' : '비밀번호 변경', okLabel: '바꾸기',
+    fields: [
+      ...(forced ? [] : [{ key: 'current', type: 'password', label: '지금 비밀번호' }]),
+      { key: 'password', type: 'password', label: '새 비밀번호 (4자 이상)' },
+      { key: 'again', type: 'password', label: '새 비밀번호 한 번 더' },
+    ],
+    body: forced ? el('p', { className: 'hint' }, '관리자가 준 임시 비밀번호로 로그인했습니다. 앞으로 쓸 비밀번호를 정해야 대화를 이어 갈 수 있습니다.') : null,
+    onSubmit: async (v) => {
+      if (v.password !== v.again) throw new Error('새 비밀번호 두 칸이 서로 다릅니다.');
+      await request('password.change', { current: v.current, password: v.password });
+      state.me.mustChange = false;
+      $('modalCancel').hidden = false;
+      ask({ title: '비밀번호를 바꿨습니다', body: el('p', {}, forced ? '이제 새 비밀번호로 로그인하면 됩니다. 다른 PC에 로그인되어 있던 곳은 로그아웃되었습니다.' : '다른 PC에 로그인되어 있던 곳은 로그아웃되었습니다.') });
+      throw Object.assign(new Error(''), { keepOpen: true });
+    },
+  });
+  $('modalCancel').hidden = forced;
+}
+
 function logout() {
   state.loggedIn = false;
+  closeModal();
+  $('modalCancel').hidden = false;
   stopRetrying();
   $('banner').hidden = true;
   localStorage.removeItem('sb.token');
@@ -389,6 +450,7 @@ async function enter(session) {
   state.conn = { ...state.conn, attempt: 0, since: null, closeReason: null, nextAt: 0, diag: null };
   $('meNick').textContent = state.me.nick;
   if (!DM_MODE) checkUpdate(session.clientUpdate);
+  if (session.mustChange && !DM_MODE) { state.me.mustChange = true; changePassword({ forced: true }); }
 
   if (DM_MODE) {
     await openView({ type: 'dm', id: Number(params.get('dm')), nick: params.get('nick') });
@@ -432,6 +494,7 @@ function onJson(m) {
       return;
     }
     case 'server.closing': state.conn.closeReason = m.reason; return;
+    case 'account.kicked': return DM_MODE ? (state.loggedIn = false, window.close()) : kicked(m.reason);
     case 'file.offer': return onFileOffer(m);
     case 'file.go': return m.p2p && window.RTCPeerConnection ? sendFileP2P(m.transferId) : sendFile(m.transferId);
     case 'file.signal': return onFileSignal(m);
@@ -452,10 +515,13 @@ function onJson(m) {
       if (state.current?.type === 'room' && state.current.id === m.room.id) renderMembers();
       else if (!state.current) openView({ type: 'room', id: m.room.id });
       return;
-    case 'room.left':
+    case 'room.left': {
+      const gone = state.rooms.get(m.roomId);
+      if (m.reason === 'deleted' && gone) ask({ title: '방이 삭제되었습니다', body: el('p', {}, `서버 관리자가 '${gone.name}' 방을 삭제했습니다.`) });
       state.rooms.delete(m.roomId);
       if (state.current?.type === 'room' && state.current.id === m.roomId) showNoRoom();
       return renderSidebar();
+    }
     case 'invite':
       if (!state.invites.some((i) => i.id === m.invite.id)) state.invites.push(m.invite);
       window.api.notify('채팅방 초대', `${m.invite.from} 님이 '${m.invite.roomName}' 방에 초대했습니다.`);
@@ -951,6 +1017,7 @@ function wirePrefs() {
   };
   $('pBgDim').oninput = () => { state.prefs.bgDim = Number($('pBgDim').value); savePrefs(); renderPrefs(); };
   $('pDmPopup').onchange = () => { state.prefs.dmPopup = $('pDmPopup').checked; savePrefs(); };
+  $('pPassword').onclick = () => { closePrefs(); changePassword(); };
   $('pReset').onclick = () => { state.prefs = { ...PREF_DEFAULTS }; savePrefs(); renderPrefs(); };
   $('prefsForm').onsubmit = (e) => { e.preventDefault(); closePrefs(); };
   $('prefs').onclick = (e) => { if (e.target === $('prefs')) closePrefs(); };
@@ -1324,7 +1391,7 @@ function ask({ title, fields = [], body = null, okLabel = '확인', onSubmit }) 
     e.preventDefault();
     if (!onSubmit) return;
     const values = Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.type === 'checkbox' ? i.checked : i.value.trim()]));
-    try { await onSubmit(values); closeModal(); } catch (err) { $('modalError').textContent = err.message; }
+    try { await onSubmit(values); closeModal(); } catch (err) { if (!err.keepOpen) $('modalError').textContent = err.message; }
   };
 }
 const closeModal = () => { $('modal').hidden = true; };
@@ -1408,6 +1475,7 @@ function wire() {
   $('btnPrefs').onclick = openPrefs;
   $('btnHelp').onclick = () => openHelp();
   $('btnLoginHelp').onclick = () => openHelp('h-offline');
+  $('btnForgot').onclick = forgotPassword;
   $('btnBannerHelp').onclick = () => openHelp('h-offline');
   $('btnHelpClose').onclick = closeHelp;
   $('help').onclick = (e) => { if (e.target === $('help')) closeHelp(); };
@@ -1511,7 +1579,8 @@ async function start() {
     } catch (e) {
       state.ws?.close();
       if (DM_MODE) return window.close();
-      if (e.code !== 'bad_token') { await showLoginConnProblem(url); $('btnResume').hidden = false; scheduleLoginRetry(); }
+      if (e.code === 'suspended') $('loginError').textContent = KICKED.suspended;
+      else if (e.code !== 'bad_token') { await showLoginConnProblem(url); $('btnResume').hidden = false; scheduleLoginRetry(); }
     }
   }
   $('login').hidden = false;
