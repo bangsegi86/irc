@@ -161,3 +161,6 @@ button.primary.stop { background: transparent; color: var(--bad); border-color: 
 .badge { min-width: 20px; text-align: center; }
 small, .hint, .logHead, .stat small { font-size: max(12px, 1em); }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0ms !important; animation-duration: 0ms !important; } }
+.fieldRow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.fieldRow label { margin: 0; }
+input:disabled { opacity: .5; }

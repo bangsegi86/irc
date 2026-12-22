@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { startServer } from '../src/server.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULTS = { port: 7070, serverPassword: '', retentionDays: 0, log: true, logDays: 14, autoStart: true, launchAtLogin: false, theme: 'system' };
+const DEFAULTS = { port: 7070, serverPassword: '', retentionDays: 0, log: true, logDays: 14, fileStore: true, fileStoreMB: 10, fileStoreDays: 2, fileStoreTotalMB: 2048, autoStart: true, launchAtLogin: false, theme: 'system' };
 const KEEP_RECENT = 3000;
 const VERSION = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8')).version;
 
@@ -76,6 +76,10 @@ function cleanSettings(input) {
     retentionDays: int(s.retentionDays, 0, 36500, 0),
     log: !!s.log,
     logDays: int(s.logDays, 0, 36500, DEFAULTS.logDays),
+    fileStore: !!s.fileStore,
+    fileStoreMB: int(s.fileStoreMB, 1, 500, DEFAULTS.fileStoreMB),
+    fileStoreDays: int(s.fileStoreDays, 1, 30, DEFAULTS.fileStoreDays),
+    fileStoreTotalMB: int(s.fileStoreTotalMB, 10, 1_000_000, DEFAULTS.fileStoreTotalMB),
     autoStart: !!s.autoStart,
     launchAtLogin: !!s.launchAtLogin,
     theme: ['system', 'light', 'dark'].includes(s.theme) ? s.theme : 'system',
@@ -115,6 +119,7 @@ async function startSrv() {
     s = startServer({
       port: settings.port, dbPath: path.join(dataDir(), 'sarangbang.db'), serverPassword: settings.serverPassword, retentionDays: settings.retentionDays,
       log: { enabled: settings.log, dir: logsDir(), days: settings.logDays, echo: false, sink: onLog },
+      files: { dir: path.join(dataDir(), 'files'), enabled: settings.fileStore, maxMB: settings.fileStoreMB, days: settings.fileStoreDays, totalMB: settings.fileStoreTotalMB },
       onAdmin: (e) => { push('admin', e); if (e.kind === 'reset-request' && win && !win.isFocused()) win.flashFrame(true); },
       updatesDir: updatesDir(),
     });
@@ -200,7 +205,7 @@ async function setup() {
     saveSettings();
     nativeTheme.themeSource = settings.theme;
     try { app.setLoginItemSettings({ openAtLogin: settings.launchAtLogin }); } catch { /* 지원하지 않는 환경 */ }
-    const needRestart = ['port', 'serverPassword', 'retentionDays', 'log', 'logDays'].some((k) => before[k] !== settings[k]);
+    const needRestart = ['port', 'serverPassword', 'retentionDays', 'log', 'logDays', 'fileStore', 'fileStoreMB', 'fileStoreDays', 'fileStoreTotalMB'].some((k) => before[k] !== settings[k]);
     const wasRunning = !!server;
     if (wasRunning && needRestart) { await stopSrv('restart'); await startSrv(); }
     pushState();

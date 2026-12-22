@@ -20,12 +20,21 @@ const server = startServer({
   retentionDays: Number(process.env.RETENTION_DAYS) || 0,
   log: { enabled: logOn, dir: logDir, days: logDays },
   updatesDir: resolve(dirname(dbPath), 'updates'),
+  // 작은 파일 서버 보관: FILE_STORE=off 로 끔. 파일 하나 FILE_STORE_MB(기본 10), 보관 FILE_STORE_DAYS(기본 2일 뒤 0시), 전체 FILE_STORE_TOTAL_MB(기본 2048)
+  files: {
+    dir: resolve(dirname(dbPath), 'files'),
+    enabled: !/^(off|0|false|no)$/i.test(process.env.FILE_STORE || 'on'),
+    maxMB: Number(process.env.FILE_STORE_MB) || 10,
+    days: Number(process.env.FILE_STORE_DAYS) || 2,
+    totalMB: Number(process.env.FILE_STORE_TOTAL_MB) || 2048,
+  },
 });
 
 server.ready.then(() => {
   console.log('사랑방 서버가 켜졌습니다.');
   console.log(`  데이터 위치 : ${dbPath}`);
   console.log(`  접속 암호   : ${process.env.SERVER_PASSWORD ? '설정됨' : '없음'}`);
+  console.log(`  파일 보관   : ${/^(off|0|false|no)$/i.test(process.env.FILE_STORE || 'on') ? '끔' : `${Number(process.env.FILE_STORE_MB) || 10}MB 이하 파일을 ${Number(process.env.FILE_STORE_DAYS) || 2}일 뒤 0시까지`}`);
   console.log(`  기록(로그)  : ${logOn ? `켜짐 → ${logDir} (${logDays > 0 ? `${logDays}일 보관` : '계속 보관'}, 메시지 내용은 남기지 않음)` : '꺼짐 (LOG=on 으로 켤 수 있음)'}`);
   console.log('  클라이언트에 입력할 주소:');
   console.log(`    이 PC에서      ws://localhost:${port}`);

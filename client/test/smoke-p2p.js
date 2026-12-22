@@ -54,7 +54,7 @@ async function run() {
     assert.equal(await js(`document.querySelectorAll('.file .bar').length`), 0, '다 받으면 진행 막대는 사라져야 함');
     console.log(`[진행 표시 예] ${bar.text}`);
     assert.ok(fs.readFileSync(saved).equals(fs.readFileSync(file)), '받은 파일이 원본과 같아야 함');
-    assert.deepEqual(stats, { p2p: 1, relay: 0 }, '서버 경유가 아니라 직접 전송이어야 함');
+    assert.deepEqual(stats, { p2p: 1, relay: 0, stored: 0 }, '서버 경유가 아니라 직접 전송이어야 함');
     await js(`input.textContent='받았음'; composer.requestSubmit()`);
     await sleep(500);
   }

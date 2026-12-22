@@ -28,7 +28,11 @@ const state = {
   lastRoom: null,            // 1:1 대화를 닫으면 돌아갈 방
   atLatest: true, newestId: null, loadingNewer: false, // 검색 결과로 이동해 지난 대화를 보는 중인지
   conn: { attempt: 0, since: null, closeReason: null, timer: null, tick: null, nextAt: 0, diag: null }, // 서버 연결이 끊겼을 때
-  stats: { p2p: 0, relay: 0 },  // 받은 파일 수(전송 방식별)
+  stats: { p2p: 0, relay: 0, stored: 0 },  // 받은 파일 수(전송 방식별)
+  fileStore: null,          // 서버의 작은 파일 보관 정책 { maxBytes, days } (끄면 null)
+  fileMsgs: new Map(),      // 메시지 ID -> 파일 메시지(보관 정보가 바뀌면 다시 그린다)
+  uploads: new Map(),       // 서버에 올리는 중: 메시지 ID -> { sent, total } | { error }
+  fetching: new Set(),      // 서버에서 받는 중인 메시지 ID
 };
 
 function el(tag, props = {}, ...children) {
@@ -44,6 +48,7 @@ const ICONS = {
   chat: '<path d="M4 5h16v11H9l-5 4z"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/>',
   reply: '<path d="M9 7 4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 6 6v1"/>',
+  cloud: '<path d="M7 18a4.5 4.5 0 0 1-.6-9 6 6 0 0 1 11.4 1.6A3.8 3.8 0 0 1 17.5 18z"/>',
   file: '<path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/>',
   image: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m4 18 5.5-5 4 3.5 2.5-2L20 18"/>',
 };
@@ -439,6 +444,7 @@ async function enter(session) {
   state.rooms = new Map(session.rooms.map((r) => [r.id, r]));
   state.invites = session.invites;
   state.notices = session.notices || [];
+  state.fileStore = session.fileStore || null;
   const { users } = await request('users.list');
   state.users = new Map(users.map((u) => [u.id, u]));
   $('login').hidden = true;
@@ -479,6 +485,7 @@ function onJson(m) {
       u.online = m.online;
       state.users.set(u.id, u);
       for (const r of state.rooms.values()) for (const mem of r.members) if (mem.id === u.id) mem.online = m.online;
+      for (const [id, fm] of state.fileMsgs) if (fm.from.id === u.id && fm.from.id !== state.me.id) refreshFileBox(id); // '보낸 사람이 접속해 있을 때…' 안내를 바로 고친다
       if (!DM_MODE) { renderSidebar(); renderMembers(); }
       return;
     }
@@ -495,6 +502,7 @@ function onJson(m) {
     }
     case 'server.closing': state.conn.closeReason = m.reason; return;
     case 'account.kicked': return DM_MODE ? (state.loggedIn = false, window.close()) : kicked(m.reason);
+    case 'msg.file': return setStored(m.msgId, m.stored);
     case 'file.offer': return onFileOffer(m);
     case 'file.go': return m.p2p && window.RTCPeerConnection ? sendFileP2P(m.transferId) : sendFile(m.transferId);
     case 'file.signal': return onFileSignal(m);
@@ -678,6 +686,7 @@ async function openView(view, { around = null } = {}) {
   if (view.type === 'room') state.lastRoom = view;
   state.unread.delete(keyOf(view));
   state.fileBoxes.clear();
+  state.fileMsgs.clear();
   if (!same) { setReply(null); clearPasted(); } // 다른 방으로 잘못 보내지 않도록 비운다
   const isRoom = view.type === 'room';
   $('chatTitle').textContent = isRoom ? state.rooms.get(view.id)?.name ?? '' : `${view.nick} 님과 1:1 대화`;
@@ -825,6 +834,7 @@ function buildMessage(msg) {
   if (msg.file) {
     const box = el('div', { className: 'file' });
     state.fileBoxes.set(msg.id, box);
+    state.fileMsgs.set(msg.id, msg);
     body.append(box);
     renderFile(msg, box, true);
   }
@@ -860,8 +870,10 @@ async function sendText() {
 async function sendMessage(body) {
   const view = state.current;
   const target = view.type === 'room' ? { roomId: view.id } : { toUserId: view.id };
-  await request('msg.send', { ...target, ...body, replyTo: state.replyTo?.id });
+  const { msg } = await request('msg.send', { ...target, ...body, replyTo: state.replyTo?.id });
   setReply(null);
+  if (msg?.file) uploadStored(msg); // 작은 파일은 서버에도 맡겨 둔다(기다리지 않음)
+  return msg;
 }
 
 async function sendFiles(files) {
@@ -1126,22 +1138,91 @@ async function renderFile(msg, box, allowAuto) {
   const local = await window.api.localFile(f.fileId);
   const label = el('div', { className: 'fname' }, icon(isImage ? 'image' : 'file', 20), el('span', {}, f.name), el('small', {}, fmtSize(f.size)));
   const status = el('div', { className: 'status' });
+  const tag = storeTag(msg);
 
   if (local) {
     const open = () => window.api.openFile(f.fileId);
     box.replaceChildren(label);
+    if (tag) box.append(tag);
     if (isImage) box.append(el('img', { src: local.url, alt: f.name, title: '눌러서 열기', onclick: open, onload: keepBottom }));
     box.append(el('div', { className: 'row' }, el('button', { onclick: open }, '열기'), el('button', { onclick: () => window.api.showFile(f.fileId) }, '폴더 보기'),
-      mine ? null : el('button', { title: '보낸 사람 PC에서 한 번 더 받습니다(새 이름으로 저장)', onclick: () => download(msg, box) }, '다시 받기')));
+      mine ? null : el('button', { title: storedValid(f) ? '서버에서 한 번 더 받습니다(새 이름으로 저장)' : '보낸 사람 PC에서 한 번 더 받습니다(새 이름으로 저장)', onclick: () => download(msg, box) }, '다시 받기')));
     return;
   }
-  if (mine) {
+  const senderOnline = mine || !!state.users.get(msg.from.id)?.online;
+  if (mine && !storedValid(f)) {
     status.textContent = '이 PC에 원본 파일이 없어 다른 사람이 받을 수 없습니다.';
     box.replaceChildren(label, status);
     return;
   }
-  box.replaceChildren(label, status, el('div', { className: 'row' }, el('button', { onclick: () => download(msg, box) }, '받기')));
-  if (allowAuto && isImage && f.size <= AUTO_IMAGE_MAX && state.users.get(msg.from.id)?.online) download(msg, box, true);
+  if (!storedValid(f) && !senderOnline) status.textContent = f.stored ? `서버 보관 기간(${fmtExpiry(f.stored.expires)})이 끝났습니다. 보낸 사람이 접속해 있을 때 받을 수 있습니다.` : '보낸 사람이 접속해 있을 때 받을 수 있습니다.';
+  box.replaceChildren(label, ...(tag ? [tag] : []), status, el('div', { className: 'row' }, el('button', { onclick: () => download(msg, box) }, '받기')));
+  if (allowAuto && isImage && f.size <= AUTO_IMAGE_MAX && !mine && (storedValid(f) || senderOnline)) download(msg, box, true);
+}
+
+// ---------------- 파일: 서버에 잠깐 보관(작은 파일) ----------------
+const storedValid = (f) => !!f?.stored && f.stored.expires > Date.now();
+const fmtExpiry = (t) => { const d = new Date(t); return `${d.getMonth() + 1}월 ${d.getDate()}일 0시`; };
+const unwrap = (r) => { if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code }); return r.value; };
+const auth = () => ({ server: localStorage.getItem('sb.url'), token: localStorage.getItem('sb.token') });
+
+// 카드에 붙는 한 줄: 올리는 중 / 보관됨(언제까지) / 보관 못 함
+function storeTag(msg) {
+  const up = state.uploads.get(msg.id);
+  if (up?.error) return el('div', { className: 'storeTag bad' }, icon('cloud', 14), up.error);
+  if (up) return el('div', { className: 'storeTag' }, icon('cloud', 14), `서버에 보관하는 중… ${Math.floor((up.sent / Math.max(up.total, 1)) * 100)}%`);
+  if (storedValid(msg.file)) return el('div', { className: 'storeTag ok', title: '보낸 사람이 꺼져 있어도 이 날짜까지 받을 수 있습니다' }, icon('cloud', 14), `서버에 보관됨 · ${fmtExpiry(msg.file.stored.expires)}까지`);
+  return null;
+}
+function refreshFileBox(msgId) {
+  const box = state.fileBoxes.get(msgId), msg = state.fileMsgs.get(msgId);
+  if (!box || !msg || !box.isConnected || state.fetching.has(msgId) || [...state.incoming.values()].some((t) => t.msg.id === msgId)) return;
+  renderFile(msg, box, false);
+}
+function setStored(msgId, stored) {
+  const msg = state.fileMsgs.get(msgId);
+  if (!msg) return;
+  msg.file.stored = stored;
+  refreshFileBox(msgId);
+}
+
+async function uploadStored(msg) {
+  const max = state.fileStore?.maxBytes;
+  if (!max || msg.file.size > max || storedValid(msg.file) || state.uploads.has(msg.id)) return;
+  state.uploads.set(msg.id, { sent: 0, total: msg.file.size });
+  refreshFileBox(msg.id);
+  try {
+    const r = unwrap(await window.api.uploadStored({ ...auth(), msgId: msg.id, fileId: msg.file.fileId }));
+    state.uploads.delete(msg.id);
+    const known = state.fileMsgs.get(msg.id);
+    if (known) known.file.stored = r.stored;
+    msg.file.stored = r.stored;
+  } catch (e) {
+    const why = { full: '서버의 보관 공간이 가득 찼습니다.', too_big: '서버에 보관하기엔 큰 파일입니다.', disabled: '서버가 파일 보관을 쓰지 않습니다.' }[e.code];
+    if (e.code === 'exists') state.uploads.delete(msg.id);
+    else state.uploads.set(msg.id, { error: `서버에 보관하지 못했습니다${why ? ` — ${why}` : ''}. 이 PC가 켜져 있을 때 받을 수 있습니다.` });
+  }
+  refreshFileBox(msg.id);
+}
+
+// 서버에 보관된 파일 받기. 보관이 끝났으면 false → 보낸 사람 PC에서 받기로 넘어간다
+async function downloadStored(msg, box, quiet) {
+  state.fetching.add(msg.id);
+  showProgress(box, 0);
+  setStatus(box, '서버에서 받는 중…');
+  try {
+    unwrap(await window.api.fetchStored({ ...auth(), msgId: msg.id, fileId: msg.file.fileId, name: msg.file.name, size: msg.file.size }));
+    state.stats.stored++;
+    return true;
+  } catch (e) {
+    if (['not_stored', 'disabled', 'http_404'].includes(e.code)) { msg.file.stored = null; state.fetching.delete(msg.id); return false; }
+    state.fetching.delete(msg.id);
+    await renderFile(msg, state.fileBoxes.get(msg.id) || box, false);
+    if (!quiet) setStatus(state.fileBoxes.get(msg.id) || box, e.message, true);
+    return true;
+  } finally {
+    if (state.fetching.delete(msg.id)) { const b = state.fileBoxes.get(msg.id) || box; await renderFile(msg, b, false); }
+  }
 }
 
 function keepBottom() {
@@ -1169,7 +1250,10 @@ function setStatus(box, text, bad) {
 
 // ---------------- 파일: 받기 ----------------
 async function download(msg, box, quiet) {
-  if ([...state.incoming.values()].some((t) => t.msg.id === msg.id)) return;
+  if (state.fetching.has(msg.id) || [...state.incoming.values()].some((t) => t.msg.id === msg.id)) return;
+  // 보낸 사람이 켜져 있으면 그 PC에서 직접(서버 부담 적음), 없으면 서버에 보관된 것을 받는다
+  const senderOnline = msg.from.id !== state.me.id && !!state.users.get(msg.from.id)?.online;
+  if (storedValid(msg.file) && !senderOnline && await downloadStored(msg, box, quiet)) return;
   showProgress(box, 0);
   setStatus(box, '보낸 사람 PC에 요청하는 중…');
   const handle = await window.api.saveStart(msg.file.name);
@@ -1178,6 +1262,7 @@ async function download(msg, box, quiet) {
     state.incoming.set(transferId, { msg, handle, received: 0, chain: Promise.resolve(), sig: Promise.resolve(), pc: null, direct: false });
   } catch (e) {
     await window.api.saveAbort(handle);
+    if (storedValid(msg.file) && await downloadStored(msg, box, quiet)) return; // 보낸 사람 쪽이 안 되면 서버 보관본으로
     await renderFile(msg, state.fileBoxes.get(msg.id) || box, false);
     if (!quiet) setStatus(state.fileBoxes.get(msg.id) || box, e.message, true);
   }
@@ -1476,6 +1561,20 @@ function wire() {
   $('btnHelp').onclick = () => openHelp();
   $('btnLoginHelp').onclick = () => openHelp('h-offline');
   $('btnForgot').onclick = forgotPassword;
+  window.api.onUploadProgress(({ msgId, sent, total }) => {
+    const up = state.uploads.get(msgId);
+    if (!up || up.error) return;
+    up.sent = sent; up.total = total;
+    const t = state.fileBoxes.get(msgId)?.querySelector('.storeTag');
+    if (t) t.lastChild.textContent = `서버에 보관하는 중… ${Math.floor((sent / Math.max(total, 1)) * 100)}%`;
+  });
+  window.api.onFetchProgress(({ msgId, received, total }) => {
+    const box = state.fileBoxes.get(msgId);
+    if (!box || !state.fetching.has(msgId)) return;
+    const pct = Math.min(100, Math.floor((received / Math.max(total, 1)) * 100));
+    showProgress(box, pct);
+    setStatus(box, `${pct}% · ${fmtSize(received)} / ${fmtSize(total)} · 서버에서 받기`);
+  });
   $('btnBannerHelp').onclick = () => openHelp('h-offline');
   $('btnHelpClose').onclick = closeHelp;
   $('help').onclick = (e) => { if (e.target === $('help')) closeHelp(); };
