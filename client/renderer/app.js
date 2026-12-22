@@ -28,7 +28,11 @@ const state = {
   lastRoom: null,            // 1:1 대화를 닫으면 돌아갈 방
   atLatest: true, newestId: null, loadingNewer: false, // 검색 결과로 이동해 지난 대화를 보는 중인지
   conn: { attempt: 0, since: null, closeReason: null, timer: null, tick: null, nextAt: 0, diag: null }, // 서버 연결이 끊겼을 때
-  stats: { p2p: 0, relay: 0 },  // 받은 파일 수(전송 방식별)
+  stats: { p2p: 0, relay: 0, stored: 0 },  // 받은 파일 수(전송 방식별)
+  fileStore: null,          // 서버의 작은 파일 보관 정책 { maxBytes, days } (끄면 null)
+  fileMsgs: new Map(),      // 메시지 ID -> 파일 메시지(보관 정보가 바뀌면 다시 그린다)
+  uploads: new Map(),       // 서버에 올리는 중: 메시지 ID -> { sent, total } | { error }
+  fetching: new Set(),      // 서버에서 받는 중인 메시지 ID
 };
 
 function el(tag, props = {}, ...children) {
@@ -44,6 +48,7 @@ const ICONS = {
   chat: '<path d="M4 5h16v11H9l-5 4z"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/>',
   reply: '<path d="M9 7 4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 6 6v1"/>',
+  cloud: '<path d="M7 18a4.5 4.5 0 0 1-.6-9 6 6 0 0 1 11.4 1.6A3.8 3.8 0 0 1 17.5 18z"/>',
   file: '<path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/>',
   image: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m4 18 5.5-5 4 3.5 2.5-2L20 18"/>',
 };
@@ -179,6 +184,7 @@ async function reconnect() {
     await enter(await request('login', { token: localStorage.getItem('sb.token') }));
   } catch (e) {
     if (e.code === 'bad_token') return logout();
+    if (e.code === 'suspended') return kicked('suspended');
     if (connected()) { const ws = state.ws; state.ws = null; ws.close(); }
     await diagnoseNow();
     showConnProblem();
@@ -355,14 +361,74 @@ async function tryResume() {
     await enter(await request('login', { token }));
   } catch (e) {
     state.ws?.close();
-    if (e.code === 'bad_token') { stopLoginRetry(); $('loginConn').hidden = true; $('loginError').textContent = '로그인이 만료되었습니다. 닉네임과 비밀번호로 로그인해 주세요.'; return; }
+    if (e.code === 'bad_token' || e.code === 'suspended') { stopLoginRetry(); $('loginConn').hidden = true; $('loginError').textContent = e.code === 'suspended' ? KICKED.suspended : '로그인이 만료되었습니다. 닉네임과 비밀번호로 로그인해 주세요.'; return; }
     await showLoginConnProblem(url);
     scheduleLoginRetry();
   }
 }
 
+// 관리자가 계정을 정리했을 때: 로그인 화면으로 돌아가 이유를 알려 준다
+const KICKED = {
+  reset: '관리자가 비밀번호를 초기화했습니다. 관리자에게 받은 임시 비밀번호로 다시 로그인해 주세요.',
+  suspended: '관리자가 이 계정을 정지했습니다. 서버 관리자에게 문의해 주세요.',
+  logout: '관리자가 로그아웃시켰습니다. 다시 로그인해 주세요.',
+};
+function kicked(reason) {
+  logout();
+  $('loginConn').hidden = true;
+  $('loginError').textContent = KICKED[reason] || KICKED.logout;
+  if (reason === 'reset') { $('fPass').value = ''; $('fPass').focus(); }
+}
+
+// 로그인 화면: 비밀번호를 잊었을 때 관리자에게 재설정 요청
+function forgotPassword() {
+  ask({
+    title: '비밀번호를 잊으셨나요?', okLabel: '요청 보내기',
+    fields: [{ key: 'nick', label: '닉네임', value: $('fNick').value.trim() }],
+    body: el('p', { className: 'hint' }, '서버 관리자에게 비밀번호 재설정을 요청합니다. 관리자가 임시 비밀번호를 알려 주면 그걸로 로그인하세요. 로그인하면 바로 새 비밀번호를 정하게 됩니다.'),
+    onSubmit: async (v) => {
+      if (!v.nick) throw new Error('닉네임을 입력해 주세요.');
+      const url = normalizeUrl($('fUrl').value);
+      try {
+        await connect(url);
+        await request('password.forgot', { nick: v.nick });
+      } catch (e) {
+        throw new Error(e.kind === 'conn' ? '서버에 연결할 수 없습니다. 위의 서버 주소를 확인하거나 서버가 켜질 때 다시 시도해 주세요.' : e.message);
+      } finally { const ws = state.ws; state.ws = null; ws?.close(); }
+      $('fNick').value = v.nick;
+      $('loginError').textContent = '';
+      ask({ title: '요청을 보냈습니다', body: el('p', {}, '서버 관리자가 확인하면 임시 비밀번호를 알려 줍니다. 받은 임시 비밀번호로 로그인해 주세요.') });
+      throw Object.assign(new Error(''), { keepOpen: true });
+    },
+  });
+}
+
+// 비밀번호 바꾸기(임시 비밀번호로 들어왔을 때는 지금 비밀번호를 묻지 않고, 닫을 수도 없다)
+function changePassword({ forced = false } = {}) {
+  ask({
+    title: forced ? '새 비밀번호를 정해 주세요' : '비밀번호 변경', okLabel: '바꾸기',
+    fields: [
+      ...(forced ? [] : [{ key: 'current', type: 'password', label: '지금 비밀번호' }]),
+      { key: 'password', type: 'password', label: '새 비밀번호 (4자 이상)' },
+      { key: 'again', type: 'password', label: '새 비밀번호 한 번 더' },
+    ],
+    body: forced ? el('p', { className: 'hint' }, '관리자가 준 임시 비밀번호로 로그인했습니다. 앞으로 쓸 비밀번호를 정해야 대화를 이어 갈 수 있습니다.') : null,
+    onSubmit: async (v) => {
+      if (v.password !== v.again) throw new Error('새 비밀번호 두 칸이 서로 다릅니다.');
+      await request('password.change', { current: v.current, password: v.password });
+      state.me.mustChange = false;
+      $('modalCancel').hidden = false;
+      ask({ title: '비밀번호를 바꿨습니다', body: el('p', {}, forced ? '이제 새 비밀번호로 로그인하면 됩니다. 다른 PC에 로그인되어 있던 곳은 로그아웃되었습니다.' : '다른 PC에 로그인되어 있던 곳은 로그아웃되었습니다.') });
+      throw Object.assign(new Error(''), { keepOpen: true });
+    },
+  });
+  $('modalCancel').hidden = forced;
+}
+
 function logout() {
   state.loggedIn = false;
+  closeModal();
+  $('modalCancel').hidden = false;
   stopRetrying();
   $('banner').hidden = true;
   localStorage.removeItem('sb.token');
@@ -378,6 +444,7 @@ async function enter(session) {
   state.rooms = new Map(session.rooms.map((r) => [r.id, r]));
   state.invites = session.invites;
   state.notices = session.notices || [];
+  state.fileStore = session.fileStore || null;
   const { users } = await request('users.list');
   state.users = new Map(users.map((u) => [u.id, u]));
   $('login').hidden = true;
@@ -389,6 +456,7 @@ async function enter(session) {
   state.conn = { ...state.conn, attempt: 0, since: null, closeReason: null, nextAt: 0, diag: null };
   $('meNick').textContent = state.me.nick;
   if (!DM_MODE) checkUpdate(session.clientUpdate);
+  if (session.mustChange && !DM_MODE) { state.me.mustChange = true; changePassword({ forced: true }); }
 
   if (DM_MODE) {
     await openView({ type: 'dm', id: Number(params.get('dm')), nick: params.get('nick') });
@@ -417,6 +485,7 @@ function onJson(m) {
       u.online = m.online;
       state.users.set(u.id, u);
       for (const r of state.rooms.values()) for (const mem of r.members) if (mem.id === u.id) mem.online = m.online;
+      for (const [id, fm] of state.fileMsgs) if (fm.from.id === u.id && fm.from.id !== state.me.id) refreshFileBox(id); // '보낸 사람이 접속해 있을 때…' 안내를 바로 고친다
       if (!DM_MODE) { renderSidebar(); renderMembers(); }
       return;
     }
@@ -432,6 +501,8 @@ function onJson(m) {
       return;
     }
     case 'server.closing': state.conn.closeReason = m.reason; return;
+    case 'account.kicked': return DM_MODE ? (state.loggedIn = false, window.close()) : kicked(m.reason);
+    case 'msg.file': return setStored(m.msgId, m.stored);
     case 'file.offer': return onFileOffer(m);
     case 'file.go': return m.p2p && window.RTCPeerConnection ? sendFileP2P(m.transferId) : sendFile(m.transferId);
     case 'file.signal': return onFileSignal(m);
@@ -452,10 +523,13 @@ function onJson(m) {
       if (state.current?.type === 'room' && state.current.id === m.room.id) renderMembers();
       else if (!state.current) openView({ type: 'room', id: m.room.id });
       return;
-    case 'room.left':
+    case 'room.left': {
+      const gone = state.rooms.get(m.roomId);
+      if (m.reason === 'deleted' && gone) ask({ title: '방이 삭제되었습니다', body: el('p', {}, `서버 관리자가 '${gone.name}' 방을 삭제했습니다.`) });
       state.rooms.delete(m.roomId);
       if (state.current?.type === 'room' && state.current.id === m.roomId) showNoRoom();
       return renderSidebar();
+    }
     case 'invite':
       if (!state.invites.some((i) => i.id === m.invite.id)) state.invites.push(m.invite);
       window.api.notify('채팅방 초대', `${m.invite.from} 님이 '${m.invite.roomName}' 방에 초대했습니다.`);
@@ -610,8 +684,10 @@ async function openView(view, { around = null } = {}) {
   const same = state.current && keyOf(state.current) === keyOf(view);
   state.current = view;
   if (view.type === 'room') state.lastRoom = view;
+  const unreadCount = same ? 0 : state.unread.get(keyOf(view)) || 0; // '여기부터 새 메시지' 줄을 넣을 자리
   state.unread.delete(keyOf(view));
   state.fileBoxes.clear();
+  state.fileMsgs.clear();
   if (!same) { setReply(null); clearPasted(); } // 다른 방으로 잘못 보내지 않도록 비운다
   const isRoom = view.type === 'room';
   $('chatTitle').textContent = isRoom ? state.rooms.get(view.id)?.name ?? '' : `${view.nick} 님과 1:1 대화`;
@@ -632,7 +708,11 @@ async function openView(view, { around = null } = {}) {
   $('jumpText').textContent = '지난 대화를 보고 있습니다.';
   if (around != null) await loadAround(around); else await loadHistory();
   $('jumpBar').hidden = state.atLatest;
-  if (around == null) scrollToBottom();
+  if (around == null) {
+    const sep = unreadCount ? markNew(unreadCount) : null;
+    if (sep && sep.offsetTop < $('messages').scrollHeight - $('messages').clientHeight) $('messages').scrollTop = sep.offsetTop - 12; // 새 메시지가 화면보다 많으면 첫 새 메시지부터
+    else scrollToBottom();
+  }
   Editor.focus();
 }
 
@@ -702,13 +782,27 @@ function fixDays() {
     const newDay = d.toDateString() !== last;
     if (newDay) {
       last = d.toDateString();
-      m.before(el('div', { className: 'day' }, d.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' })));
+      m.before(el('div', { className: 'day', role: 'separator' }, el('span', {}, d.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' }))));
     }
     // 같은 사람이 5분 안에 이어 보낸 메시지는 이름·사진을 한 번만 보여 준다(답글은 따로)
-    const cont = !newDay && prev && prev.dataset.uid === m.dataset.uid && !m.dataset.reply && Number(m.dataset.ts) - Number(prev.dataset.ts) < 5 * 60 * 1000;
+    const afterSep = m.previousElementSibling?.classList.contains('newSep');
+    const cont = !newDay && !afterSep && prev && prev.dataset.uid === m.dataset.uid && !m.dataset.reply && Number(m.dataset.ts) - Number(prev.dataset.ts) < 5 * 60 * 1000;
     m.classList.toggle('cont', !!cont);
     prev = m;
   }
+}
+
+// 읽지 않은 메시지 앞에 '여기부터 새 메시지' 줄
+function markNew(count) {
+  const box = $('messages');
+  box.querySelector('.newSep')?.remove();
+  const others = [...box.querySelectorAll('.msg')].filter((m) => Number(m.dataset.uid) !== state.me.id);
+  const first = others[others.length - count];
+  if (!first) return null;
+  const sep = el('div', { className: 'newSep', role: 'separator' }, el('span', {}, `여기부터 새 메시지 ${count}개`));
+  first.before(sep);
+  fixDays();
+  return sep;
 }
 
 function flashMessage(id) {
@@ -750,7 +844,8 @@ function buildMessage(msg) {
   node.dataset.clock = new Date(msg.ts).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }); // 이어 보낸 메시지 옆 짧은 시각
   if (msg.replyTo) node.dataset.reply = '1';
   const body = el('div', { className: 'body' });
-  body.append(el('div', { className: 'head' }, el('span', { className: 'nick' }, msg.from.nick), el('span', { className: 'time', title: fmtTime(msg.ts) }, fmtClock(msg.ts))));
+  // 이름 색: 차례로 가입한 사람끼리 비슷한 색이 되지 않게 3칸씩 건너뛴다
+  body.append(el('div', { className: 'head' }, el('span', { className: `nick n${(msg.from.id * 3) % 8}` }, msg.from.nick), el('span', { className: 'time', title: fmtTime(msg.ts) }, fmtClock(msg.ts))));
   if (msg.replyTo) {
     body.append(el('div', { className: 'quote', title: '원문으로 이동', onclick: () => flashMessage(msg.replyTo.id) }, icon('reply', 14), el('span', { className: 'qt' }, el('b', {}, msg.replyTo.nick), ` ${msg.replyTo.text}`)));
   }
@@ -759,6 +854,7 @@ function buildMessage(msg) {
   if (msg.file) {
     const box = el('div', { className: 'file' });
     state.fileBoxes.set(msg.id, box);
+    state.fileMsgs.set(msg.id, msg);
     body.append(box);
     renderFile(msg, box, true);
   }
@@ -794,8 +890,10 @@ async function sendText() {
 async function sendMessage(body) {
   const view = state.current;
   const target = view.type === 'room' ? { roomId: view.id } : { toUserId: view.id };
-  await request('msg.send', { ...target, ...body, replyTo: state.replyTo?.id });
+  const { msg } = await request('msg.send', { ...target, ...body, replyTo: state.replyTo?.id });
   setReply(null);
+  if (msg?.file) uploadStored(msg); // 작은 파일은 서버에도 맡겨 둔다(기다리지 않음)
+  return msg;
 }
 
 async function sendFiles(files) {
@@ -851,7 +949,7 @@ async function sendPasted() {
 
 // ---------------- 화면 설정: 글자 크기·글꼴·대화창 배경·1:1 창 ----------------
 // 이 PC에 저장(localStorage)되고, 열려 있는 1:1 창에도 바로 적용된다
-const PREF_DEFAULTS = { fontSize: 14, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false };
+const PREF_DEFAULTS = { fontSize: 15, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false };
 const BG_PRESETS = [
   { id: 'default', label: '기본' }, { id: 'paper', label: '종이', color: '#f5efe3' }, { id: 'sky', label: '하늘', color: '#e1f0fb' },
   { id: 'mint', label: '민트', color: '#def3ea' }, { id: 'peach', label: '살구', color: '#fbe7dd' }, { id: 'lavender', label: '보라', color: '#ebe6f8' },
@@ -951,6 +1049,7 @@ function wirePrefs() {
   };
   $('pBgDim').oninput = () => { state.prefs.bgDim = Number($('pBgDim').value); savePrefs(); renderPrefs(); };
   $('pDmPopup').onchange = () => { state.prefs.dmPopup = $('pDmPopup').checked; savePrefs(); };
+  $('pPassword').onclick = () => { closePrefs(); changePassword(); };
   $('pReset').onclick = () => { state.prefs = { ...PREF_DEFAULTS }; savePrefs(); renderPrefs(); };
   $('prefsForm').onsubmit = (e) => { e.preventDefault(); closePrefs(); };
   $('prefs').onclick = (e) => { if (e.target === $('prefs')) closePrefs(); };
@@ -1059,22 +1158,91 @@ async function renderFile(msg, box, allowAuto) {
   const local = await window.api.localFile(f.fileId);
   const label = el('div', { className: 'fname' }, icon(isImage ? 'image' : 'file', 20), el('span', {}, f.name), el('small', {}, fmtSize(f.size)));
   const status = el('div', { className: 'status' });
+  const tag = storeTag(msg);
 
   if (local) {
     const open = () => window.api.openFile(f.fileId);
     box.replaceChildren(label);
+    if (tag) box.append(tag);
     if (isImage) box.append(el('img', { src: local.url, alt: f.name, title: '눌러서 열기', onclick: open, onload: keepBottom }));
     box.append(el('div', { className: 'row' }, el('button', { onclick: open }, '열기'), el('button', { onclick: () => window.api.showFile(f.fileId) }, '폴더 보기'),
-      mine ? null : el('button', { title: '보낸 사람 PC에서 한 번 더 받습니다(새 이름으로 저장)', onclick: () => download(msg, box) }, '다시 받기')));
+      mine ? null : el('button', { title: storedValid(f) ? '서버에서 한 번 더 받습니다(새 이름으로 저장)' : '보낸 사람 PC에서 한 번 더 받습니다(새 이름으로 저장)', onclick: () => download(msg, box) }, '다시 받기')));
     return;
   }
-  if (mine) {
+  const senderOnline = mine || !!state.users.get(msg.from.id)?.online;
+  if (mine && !storedValid(f)) {
     status.textContent = '이 PC에 원본 파일이 없어 다른 사람이 받을 수 없습니다.';
     box.replaceChildren(label, status);
     return;
   }
-  box.replaceChildren(label, status, el('div', { className: 'row' }, el('button', { onclick: () => download(msg, box) }, '받기')));
-  if (allowAuto && isImage && f.size <= AUTO_IMAGE_MAX && state.users.get(msg.from.id)?.online) download(msg, box, true);
+  if (!storedValid(f) && !senderOnline) status.textContent = f.stored ? `서버 보관 기간(${fmtExpiry(f.stored.expires)})이 끝났습니다. 보낸 사람이 접속해 있을 때 받을 수 있습니다.` : '보낸 사람이 접속해 있을 때 받을 수 있습니다.';
+  box.replaceChildren(label, ...(tag ? [tag] : []), status, el('div', { className: 'row' }, el('button', { onclick: () => download(msg, box) }, '받기')));
+  if (allowAuto && isImage && f.size <= AUTO_IMAGE_MAX && !mine && (storedValid(f) || senderOnline)) download(msg, box, true);
+}
+
+// ---------------- 파일: 서버에 잠깐 보관(작은 파일) ----------------
+const storedValid = (f) => !!f?.stored && f.stored.expires > Date.now();
+const fmtExpiry = (t) => { const d = new Date(t); return `${d.getMonth() + 1}월 ${d.getDate()}일 0시`; };
+const unwrap = (r) => { if (!r.ok) throw Object.assign(new Error(r.message), { code: r.code }); return r.value; };
+const auth = () => ({ server: localStorage.getItem('sb.url'), token: localStorage.getItem('sb.token') });
+
+// 카드에 붙는 한 줄: 올리는 중 / 보관됨(언제까지) / 보관 못 함
+function storeTag(msg) {
+  const up = state.uploads.get(msg.id);
+  if (up?.error) return el('div', { className: 'storeTag bad' }, icon('cloud', 14), up.error);
+  if (up) return el('div', { className: 'storeTag' }, icon('cloud', 14), `서버에 보관하는 중… ${Math.floor((up.sent / Math.max(up.total, 1)) * 100)}%`);
+  if (storedValid(msg.file)) return el('div', { className: 'storeTag ok', title: '보낸 사람이 꺼져 있어도 이 날짜까지 받을 수 있습니다' }, icon('cloud', 14), `서버에 보관됨 · ${fmtExpiry(msg.file.stored.expires)}까지`);
+  return null;
+}
+function refreshFileBox(msgId) {
+  const box = state.fileBoxes.get(msgId), msg = state.fileMsgs.get(msgId);
+  if (!box || !msg || !box.isConnected || state.fetching.has(msgId) || [...state.incoming.values()].some((t) => t.msg.id === msgId)) return;
+  renderFile(msg, box, false);
+}
+function setStored(msgId, stored) {
+  const msg = state.fileMsgs.get(msgId);
+  if (!msg) return;
+  msg.file.stored = stored;
+  refreshFileBox(msgId);
+}
+
+async function uploadStored(msg) {
+  const max = state.fileStore?.maxBytes;
+  if (!max || msg.file.size > max || storedValid(msg.file) || state.uploads.has(msg.id)) return;
+  state.uploads.set(msg.id, { sent: 0, total: msg.file.size });
+  refreshFileBox(msg.id);
+  try {
+    const r = unwrap(await window.api.uploadStored({ ...auth(), msgId: msg.id, fileId: msg.file.fileId }));
+    state.uploads.delete(msg.id);
+    const known = state.fileMsgs.get(msg.id);
+    if (known) known.file.stored = r.stored;
+    msg.file.stored = r.stored;
+  } catch (e) {
+    const why = { full: '서버의 보관 공간이 가득 찼습니다.', too_big: '서버에 보관하기엔 큰 파일입니다.', disabled: '서버가 파일 보관을 쓰지 않습니다.' }[e.code];
+    if (e.code === 'exists') state.uploads.delete(msg.id);
+    else state.uploads.set(msg.id, { error: `서버에 보관하지 못했습니다${why ? ` — ${why}` : ''}. 이 PC가 켜져 있을 때 받을 수 있습니다.` });
+  }
+  refreshFileBox(msg.id);
+}
+
+// 서버에 보관된 파일 받기. 보관이 끝났으면 false → 보낸 사람 PC에서 받기로 넘어간다
+async function downloadStored(msg, box, quiet) {
+  state.fetching.add(msg.id);
+  showProgress(box, 0);
+  setStatus(box, '서버에서 받는 중…');
+  try {
+    unwrap(await window.api.fetchStored({ ...auth(), msgId: msg.id, fileId: msg.file.fileId, name: msg.file.name, size: msg.file.size }));
+    state.stats.stored++;
+    return true;
+  } catch (e) {
+    if (['not_stored', 'disabled', 'http_404'].includes(e.code)) { msg.file.stored = null; state.fetching.delete(msg.id); return false; }
+    state.fetching.delete(msg.id);
+    await renderFile(msg, state.fileBoxes.get(msg.id) || box, false);
+    if (!quiet) setStatus(state.fileBoxes.get(msg.id) || box, e.message, true);
+    return true;
+  } finally {
+    if (state.fetching.delete(msg.id)) { const b = state.fileBoxes.get(msg.id) || box; await renderFile(msg, b, false); }
+  }
 }
 
 function keepBottom() {
@@ -1102,7 +1270,10 @@ function setStatus(box, text, bad) {
 
 // ---------------- 파일: 받기 ----------------
 async function download(msg, box, quiet) {
-  if ([...state.incoming.values()].some((t) => t.msg.id === msg.id)) return;
+  if (state.fetching.has(msg.id) || [...state.incoming.values()].some((t) => t.msg.id === msg.id)) return;
+  // 보낸 사람이 켜져 있으면 그 PC에서 직접(서버 부담 적음), 없으면 서버에 보관된 것을 받는다
+  const senderOnline = msg.from.id !== state.me.id && !!state.users.get(msg.from.id)?.online;
+  if (storedValid(msg.file) && !senderOnline && await downloadStored(msg, box, quiet)) return;
   showProgress(box, 0);
   setStatus(box, '보낸 사람 PC에 요청하는 중…');
   const handle = await window.api.saveStart(msg.file.name);
@@ -1111,6 +1282,7 @@ async function download(msg, box, quiet) {
     state.incoming.set(transferId, { msg, handle, received: 0, chain: Promise.resolve(), sig: Promise.resolve(), pc: null, direct: false });
   } catch (e) {
     await window.api.saveAbort(handle);
+    if (storedValid(msg.file) && await downloadStored(msg, box, quiet)) return; // 보낸 사람 쪽이 안 되면 서버 보관본으로
     await renderFile(msg, state.fileBoxes.get(msg.id) || box, false);
     if (!quiet) setStatus(state.fileBoxes.get(msg.id) || box, e.message, true);
   }
@@ -1272,6 +1444,8 @@ async function failIncoming(transferId, reason) {
   closePeer(tr);
   await window.api.saveAbort(tr.handle);
   const box = state.fileBoxes.get(tr.msg.id);
+  const msg = state.fileMsgs.get(tr.msg.id) || tr.msg;
+  if (box && storedValid(msg.file) && await downloadStored(msg, box, false)) return; // 보낸 사람이 중간에 나갔으면 서버 보관본으로
   if (box) { await renderFile(tr.msg, box, false); setStatus(box, reason || '전송에 실패했습니다.', true); }
 }
 
@@ -1324,7 +1498,7 @@ function ask({ title, fields = [], body = null, okLabel = '확인', onSubmit }) 
     e.preventDefault();
     if (!onSubmit) return;
     const values = Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.type === 'checkbox' ? i.checked : i.value.trim()]));
-    try { await onSubmit(values); closeModal(); } catch (err) { $('modalError').textContent = err.message; }
+    try { await onSubmit(values); closeModal(); } catch (err) { if (!err.keepOpen) $('modalError').textContent = err.message; }
   };
 }
 const closeModal = () => { $('modal').hidden = true; };
@@ -1408,6 +1582,21 @@ function wire() {
   $('btnPrefs').onclick = openPrefs;
   $('btnHelp').onclick = () => openHelp();
   $('btnLoginHelp').onclick = () => openHelp('h-offline');
+  $('btnForgot').onclick = forgotPassword;
+  window.api.onUploadProgress(({ msgId, sent, total }) => {
+    const up = state.uploads.get(msgId);
+    if (!up || up.error) return;
+    up.sent = sent; up.total = total;
+    const t = state.fileBoxes.get(msgId)?.querySelector('.storeTag');
+    if (t) t.lastChild.textContent = `서버에 보관하는 중… ${Math.floor((sent / Math.max(total, 1)) * 100)}%`;
+  });
+  window.api.onFetchProgress(({ msgId, received, total }) => {
+    const box = state.fileBoxes.get(msgId);
+    if (!box || !state.fetching.has(msgId)) return;
+    const pct = Math.min(100, Math.floor((received / Math.max(total, 1)) * 100));
+    showProgress(box, pct);
+    setStatus(box, `${pct}% · ${fmtSize(received)} / ${fmtSize(total)} · 서버에서 받기`);
+  });
   $('btnBannerHelp').onclick = () => openHelp('h-offline');
   $('btnHelpClose').onclick = closeHelp;
   $('help').onclick = (e) => { if (e.target === $('help')) closeHelp(); };
@@ -1511,7 +1700,8 @@ async function start() {
     } catch (e) {
       state.ws?.close();
       if (DM_MODE) return window.close();
-      if (e.code !== 'bad_token') { await showLoginConnProblem(url); $('btnResume').hidden = false; scheduleLoginRetry(); }
+      if (e.code === 'suspended') $('loginError').textContent = KICKED.suspended;
+      else if (e.code !== 'bad_token') { await showLoginConnProblem(url); $('btnResume').hidden = false; scheduleLoginRetry(); }
     }
   }
   $('login').hidden = false;

@@ -191,7 +191,7 @@ button.wide { width: 100%; margin-top: 10px; }
 #toolbar select { width: auto; height: 32px; padding: 0 8px; background: var(--chat); }
 #toolbar button.sz-s { font-size: 11px; } #toolbar button.sz-l { font-size: 16px; } #toolbar button.sz-xl { font-size: 19px; }
 #composeRow { display: flex; gap: 4px; align-items: flex-end; padding: 6px 8px 6px 10px; }
-#input { flex: 1; min-width: 0; min-height: 44px; max-height: 300px; overflow-y: auto; padding: 11px 6px; font-size: calc(var(--chat-font, 14px) + 1px); font-family: var(--chat-family, inherit); white-space: pre-wrap; overflow-wrap: anywhere; outline: none; }
+#input { flex: 1; min-width: 0; min-height: 44px; max-height: 300px; overflow-y: auto; padding: 11px 6px; font-size: calc(var(--chat-font, 15px) + 1px); font-family: var(--chat-family, inherit); white-space: pre-wrap; overflow-wrap: anywhere; outline: none; }
 #input:empty::before { content: attr(data-placeholder); color: var(--dim); pointer-events: none; }
 #input font[size="3"] { font-size: 1em; }
 #input font[size="1"], #input font[size="2"] { font-size: .86em; }
@@ -231,7 +231,7 @@ body.dm #chatHeader { padding: 0 16px; }
 .logo { background: url(../assets/icon.png) center / cover no-repeat; border-radius: 0; }
 
 /* ---------- 화면 설정: 글자 크기·글꼴·대화창 배경 (0.13) ---------- */
-#messages, #jumpBar { font-size: var(--chat-font, 14px); font-family: var(--chat-family, inherit); }
+#messages, #jumpBar { font-size: var(--chat-font, 15px); font-family: var(--chat-family, inherit); }
 #messages { background-color: var(--chat); background-size: cover; background-position: center; background-attachment: local; color: var(--text); }
 /* 대화창 배경이 밝은지 어두운지에 맞춰 그 안의 글자색을 바꾼다(화면 밝기와 따로) */
 .pal-dark {
@@ -328,7 +328,7 @@ label.inline { display: flex; align-items: center; gap: 8px; font-weight: normal
 label.inline input[type=color] { width: 44px; height: 32px; padding: 2px; }
 .prefsCol label.check { flex-direction: row; align-items: center; font-weight: normal; }
 .previewLabel { font-size: 13px; font-weight: 700; margin-bottom: 6px; }
-.preview { border: 1px solid var(--line); border-radius: 12px; padding: 10px 0; min-height: 220px; background-color: var(--chat); background-size: cover; background-position: center; font-size: var(--chat-font, 14px); font-family: var(--chat-family, inherit); }
+.preview { border: 1px solid var(--line); border-radius: 12px; padding: 10px 0; min-height: 220px; background-color: var(--chat); background-size: cover; background-position: center; font-size: var(--chat-font, 15px); font-family: var(--chat-family, inherit); }
 .preview .pmsg { display: flex; gap: 14px; padding: 6px 14px; }
 .pmsg .body { min-width: 0; flex: 1; }
 .pmsg .head { display: flex; gap: 8px; align-items: baseline; }
@@ -462,3 +462,60 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 #banner .connText { flex: 1 1 300px; }
 #banner .connActions { flex: 0 1 auto; max-width: 100%; justify-content: flex-start; }
 #banner .connActions .connRetry { text-align: left; }
+
+/* 0.15 비밀번호 찾기·변경 */
+button.link { display: block; margin: 0 0 0 auto; border: 0; background: none; color: var(--accent-text); padding: 2px 0; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+button.link:hover { color: var(--text); }
+#modalBody .hint { color: var(--dim); font-size: 13px; line-height: 1.6; margin: 4px 0 0; }
+
+/* 0.15 서버 보관 표시 */
+.file .storeTag { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--dim); margin: 4px 0 2px; }
+.file .storeTag svg { flex: none; }
+.file .storeTag.ok { color: var(--accent-text); }
+.file .storeTag.bad { color: var(--bad, #DC2626); }
+
+/* ---------- 0.15 대화 가독성: 누가 말했는지·어디서 끊기는지가 한눈에 ---------- */
+/* 사람마다 이름 색(어두운/밝은 배경 모두 대비 4.5:1 이상 — tools/design-tokens.py 로 확인) */
+:root { --n0: #F9A8D4; --n1: #FCA5A5; --n2: #FDBA74; --n3: #FCD34D; --n4: #86EFAC; --n5: #5EEAD4; --n6: #67E8F9; --n7: #C4B5FD; }
+@media (prefers-color-scheme: light) { :root { --n0: #BE185D; --n1: #B91C1C; --n2: #C2410C; --n3: #92400E; --n4: #166534; --n5: #0F766E; --n6: #0E7490; --n7: #6D28D9; } }
+.pal-dark { --n0: #F9A8D4; --n1: #FCA5A5; --n2: #FDBA74; --n3: #FCD34D; --n4: #86EFAC; --n5: #5EEAD4; --n6: #67E8F9; --n7: #C4B5FD; }
+.pal-light { --n0: #BE185D; --n1: #B91C1C; --n2: #C2410C; --n3: #92400E; --n4: #166534; --n5: #0F766E; --n6: #0E7490; --n7: #6D28D9; }
+.msg .nick.n0 { color: var(--n0); } .msg .nick.n1 { color: var(--n1); } .msg .nick.n2 { color: var(--n2); } .msg .nick.n3 { color: var(--n3); }
+.msg .nick.n4 { color: var(--n4); } .msg .nick.n5 { color: var(--n5); } .msg .nick.n6 { color: var(--n6); } .msg .nick.n7 { color: var(--n7); }
+.msg.mine .nick { color: var(--accent-text); }
+
+/* 말한 사람이 바뀌는 곳에 숨 쉴 틈, 이어 쓴 줄은 촘촘히 */
+.msg { gap: 12px; padding-top: 2px; padding-bottom: 2px; }
+.msg:not(.cont) { margin-top: 9px; padding-top: 6px; }
+.day + .msg, .newSep + .msg, #messages > .msg:first-child { margin-top: 2px; }
+.msg .head { margin-bottom: 1px; }
+.msg .time { font-size: 12px; font-variant-numeric: tabular-nums; }
+
+/* 한 줄이 너무 길면 읽기 어렵다: 본문은 약 70자 폭까지(코드·파일 카드는 그대로) */
+.msg .body > .text, .msg .body > .rich { max-width: 46em; }
+.msg .text { line-height: 1.65; }
+
+/* 날짜 줄: 가운데 알약 */
+.day { padding: 16px 24px 6px; font-size: 12px; font-weight: 600; }
+.day span { padding: 3px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--chat); color: var(--dim); }
+#messages.hasBg .day span { background: color-mix(in srgb, var(--chat) 85%, transparent); color: var(--text); }
+
+/* 여기부터 새 메시지 */
+.newSep { display: flex; align-items: center; gap: 10px; padding: 12px 24px 2px; color: var(--badge); font-size: 12px; font-weight: 700; }
+.newSep::before, .newSep::after { content: ""; height: 1px; background: var(--badge); opacity: .7; }
+.newSep::before { width: 24px; }
+.newSep::after { flex: 1; }
+
+/* 나를 부른 메시지: 줄 전체를 칠하지 않고 왼쪽 띠 + 옅은 바탕 */
+.msg.called { background: color-mix(in srgb, var(--called) 70%, transparent); box-shadow: inset 3px 0 0 var(--mention-tx); }
+.msg.called:hover { background: var(--called); }
+
+/* 답글 원문: 왼쪽 띠가 있는 작은 인용 */
+.quote { display: inline-flex; max-width: min(100%, 46em); margin: 2px 0 4px; padding: 3px 10px 3px 8px; border-left: 3px solid var(--line-strong); border-radius: 0 8px 8px 0; background: var(--raised); font-size: .9em; }
+.quote b { color: var(--text); }
+#messages.hasBg .quote { background: color-mix(in srgb, var(--raised) 85%, transparent); }
+
+/* 답글 버튼이 코드 상자 '복사'와 겹치지 않게 줄 위쪽 경계에 걸친다 */
+.msg .replyBtn { top: -13px; right: 28px; z-index: 2; }
+/* 이어 쓴 줄: 숨긴 사진이 높이를 차지하지 않게(사진 크기가 style 속성으로 들어가므로 !important) */
+.msg.cont > .av { height: 0 !important; min-height: 0; }

@@ -26,16 +26,19 @@ const CATS = [
 ];
 const KIND_CAT = {
   '접속 시도': 'conn', '접속 종료': 'conn',
-  '가입': 'login', '닉네임 변경': 'login', '로그인 성공': 'login', '로그인 실패': 'login', '가입 실패': 'login',
+  '가입': 'login', '닉네임 변경': 'login', '비밀번호 변경': 'login', '비밀번호 재설정 요청': 'login',
+  '관리자: 비밀번호 초기화': 'server', '관리자: 계정 정지': 'server', '관리자: 정지 해제': 'server', '관리자: 강제 로그아웃': 'server', '관리자: 방 삭제': 'server', '로그인 성공': 'login', '로그인 실패': 'login', '가입 실패': 'login',
   '방 생성': 'room', '방 입장': 'room', '방 나감': 'room', '초대': 'room', '초대 수락': 'room', '초대 거절': 'room',
   '메시지': 'msg', '1:1 메시지': 'msg', '호출': 'msg', '대화 검색': 'msg',
-  '파일 요청': 'file', '파일 전송 시작': 'file', '파일 전송 완료': 'file', '파일 전송 취소': 'file', '파일 원본 없음': 'file',
+  '파일 요청': 'file', '파일 서버 보관': 'file', '파일 서버에서 받기': 'file', '보관 파일 삭제': 'file', '파일 전송 시작': 'file', '파일 전송 완료': 'file', '파일 전송 취소': 'file', '파일 원본 없음': 'file',
   '서버 시작': 'server', '서버 중지': 'server', '서버 시작 실패': 'server', '요청 실패': 'server',
   '업데이트 등록': 'server', '업데이트 해제': 'server', '업데이트 받기': 'file',
 };
 const PROBLEMS = new Set(['로그인 실패', '가입 실패', '요청 실패', '파일 전송 취소', '파일 원본 없음', '서버 시작 실패']);
 const REASONS = {
   bad_login: '닉네임 또는 비밀번호가 틀림', bad_token: '저장된 로그인이 만료됨(다른 서버 데이터이거나 초기화됨)', bad_server_password: '서버 접속 암호가 틀림',
+  disabled: '파일 보관 꺼짐', not_stored: '보관 기간 끝남', too_big: '보관하기엔 큰 파일', full: '보관 공간 가득 참', exists: '이미 보관됨', expired: '보관 기한 지남', bad_size: '크기가 다름', aborted: '올리다 끊김', disk: '디스크 저장 실패',
+  suspended: '정지된 계정', bad_password_current: '지금 비밀번호가 틀림', same_password: '같은 비밀번호로 바꾸려 함',
   nick_taken: '이미 있는 닉네임', same_nick: '지금 닉네임과 같음', bad_nick: '닉네임 형식이 맞지 않음', bad_password: '비밀번호가 너무 짧음', auth: '로그인하지 않고 요청함',
   not_member: '그 방의 구성원이 아님', no_room: '없는 방', private_room: '비공개 방(초대 필요)', name_taken: '같은 이름의 방이 있음', bad_name: '방 이름 형식이 맞지 않음',
   no_user: '없는 사용자', already_member: '이미 방에 있는 사용자', no_invite: '없는 초대', self: '자기 자신을 대상으로 함',
@@ -44,7 +47,7 @@ const REASONS = {
   EADDRINUSE: '포트를 다른 프로그램이 사용 중',
 };
 const reason = (code) => (REASONS[code] ? `${REASONS[code]}` : String(code || '알 수 없음'));
-const REQUESTS = { '업데이트 받기': '업데이트 받기', 'user.rename': '닉네임 변경', 'room.join': '방 입장', 'room.create': '방 만들기', 'room.leave': '방 나가기', 'room.invite': '초대', 'room.list': '방 목록 보기', 'msg.send': '메시지 보내기', history: '지난 대화 보기', call: '호출', 'file.request': '파일 받기', 'file.accept': '파일 보내기', 'invite.accept': '초대 수락', 'users.list': '사용자 목록 보기', 'notice.clear': '알림 지우기' };
+const REQUESTS = { 'password.change': '비밀번호 변경', '업데이트 받기': '업데이트 받기', 'user.rename': '닉네임 변경', 'room.join': '방 입장', 'room.create': '방 만들기', 'room.leave': '방 나가기', 'room.invite': '초대', 'room.list': '방 목록 보기', 'msg.send': '메시지 보내기', history: '지난 대화 보기', call: '호출', 'file.request': '파일 받기', 'file.accept': '파일 보내기', 'invite.accept': '초대 수락', 'users.list': '사용자 목록 보기', 'notice.clear': '알림 지우기' };
 
 // 한 건을 문장으로. [본문, 덧붙임(흐리게)]
 function describe(kind, f) {
@@ -52,6 +55,13 @@ function describe(kind, f) {
     case '접속 시도': return ['서버에 연결했습니다', '아직 로그인 전'];
     case '접속 종료': return ['연결을 끊었습니다', f.접속시간 ? `머문 시간 ${duration(parseInt(f.접속시간, 10))}` : ''];
     case '가입': return ['새로 가입했습니다', ''];
+    case '비밀번호 변경': return ['비밀번호를 바꿨습니다', f.방식 || ''];
+    case '비밀번호 재설정 요청': return ['비밀번호 재설정을 요청했습니다', '사용자 탭에서 처리'];
+    case '관리자: 비밀번호 초기화': return [`관리자가 ${f.닉네임} 님의 비밀번호를 초기화했습니다`, '임시 비밀번호 발급'];
+    case '관리자: 계정 정지': return [`관리자가 ${f.닉네임} 님의 계정을 정지했습니다`, ''];
+    case '관리자: 정지 해제': return [`관리자가 ${f.닉네임} 님의 정지를 풀었습니다`, ''];
+    case '관리자: 강제 로그아웃': return [`관리자가 ${f.닉네임} 님을 로그아웃시켰습니다`, ''];
+    case '관리자: 방 삭제': return [`관리자가 방 ${f.방} 을 삭제했습니다`, f.구성원 != null ? `구성원 ${f.구성원}명` : ''];
     case '닉네임 변경': return [`닉네임을 '${f.이전}' 에서 '${f.닉네임}' (으)로 바꿨습니다`, ''];
     case '로그인 성공': return ['로그인했습니다', [f.방식, f.버전 && `프로그램 ${f.버전}`].filter(Boolean).join(' · ')];
     case '로그인 실패': return [`로그인 실패 — ${reason(f.사유)}`, ''];
@@ -66,6 +76,9 @@ function describe(kind, f) {
     case '1:1 메시지': return [`${f.상대} 님에게 1:1 메시지를 보냈습니다`, [f.파일크기 != null ? `파일 ${size(f.파일크기)}` : `${f.글자수}자`, f.서식 && '서식 있음', f.답글 && '답글', f.번호 && `#${f.번호}`].filter(Boolean).join(' · ')];
     case '대화 검색': return [`대화를 검색했습니다`, [f.범위, f.결과 != null && `${f.결과}건`].filter(Boolean).join(' · ')];
     case '호출': return [`${f.대상} 님을 호출했습니다`, [f.방 && `방 '${f.방}'`, f.상대접속 === '예' ? '상대 접속 중' : '상대 자리 비움(다음 접속 때 전달)'].filter(Boolean).join(' · ')];
+    case '파일 서버 보관': return ['파일을 서버에 보관했습니다', [size(f.크기), f.보관기한 && `${f.보관기한}까지`, f.메시지번호 && `메시지 #${f.메시지번호}`].filter(Boolean).join(' · ')];
+    case '파일 서버에서 받기': return ['서버에 보관된 파일을 받았습니다', [size(f.크기), f.메시지번호 && `메시지 #${f.메시지번호}`].filter(Boolean).join(' · ')];
+    case '보관 파일 삭제': return [`보관 파일 ${f.개수}개를 지웠습니다`, f.사유 || ''];
     case '파일 요청': return ['파일 받기를 요청했습니다', [f.크기 != null && size(f.크기), f.전송번호 && `전송 ${f.전송번호}`, f.메시지번호 && `메시지 #${f.메시지번호}`].filter(Boolean).join(' · ')];
     case '파일 전송 시작': return ['파일을 보내기 시작했습니다', [f.방식, f.전송번호 && `전송 ${f.전송번호}`].filter(Boolean).join(' · ')];
     case '파일 전송 완료': return ['파일 전송이 끝났습니다', [f.방식, f.전송번호 && `전송 ${f.전송번호}`].filter(Boolean).join(' · ')];
@@ -195,6 +208,64 @@ function renderUpdate() {
 }
 let picked = null;
 
+// ---------------- 사용자·방 관리 ----------------
+const when = (ts) => (ts ? new Date(ts).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '–');
+const plainMsg = (err) => String(err?.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+
+// 위험한 버튼은 한 번 더 눌러야 실행(창을 띄우지 않는 확인)
+function confirmButton(label, confirmLabel, action, cls = '') {
+  const b = el('button', { type: 'button', className: cls }, label);
+  let armed = null;
+  b.onclick = async () => {
+    if (!armed) { b.textContent = confirmLabel; b.classList.add('danger'); armed = setTimeout(() => { armed = null; b.textContent = label; b.classList.toggle('danger', cls.includes('danger')); }, 4000); return; }
+    clearTimeout(armed); armed = null; b.disabled = true;
+    try { await action(); } catch (e) { alertLine(plainMsg(e)); } finally { b.disabled = false; renderUsers(); }
+  };
+  return b;
+}
+function alertLine(text) { $('tempBox').hidden = false; $('tempPw').textContent = ''; $('btnTempCopy').hidden = true; $('tempNote').textContent = text; }
+function showTemp({ nick, temp }) {
+  $('tempBox').hidden = false;
+  $('btnTempCopy').hidden = false;
+  $('tempPw').textContent = temp;
+  $('tempNote').textContent = `${nick} 님에게 이 임시 비밀번호를 알려 주세요. 로그인하면 새 비밀번호를 정하게 됩니다. (기록에는 남지 않습니다)`;
+  $('tempBox').scrollIntoView({ block: 'nearest' });
+}
+
+async function renderUsers() {
+  const running = !!ui.state?.running;
+  $('usersOff').hidden = running;
+  if (!running) { for (const id of ['reqList']) $(id).replaceChildren(); $('userTable').tBodies[0].replaceChildren(); $('roomTable').tBodies[0].replaceChildren(); return; }
+  let users, reqs, rooms;
+  try { [users, reqs, rooms] = await Promise.all([window.srv.adminUsers(), window.srv.adminRequests(), window.srv.adminRooms()]); } catch { return; }
+  const reset = async (id) => showTemp(await window.srv.adminResetPassword(id));
+  $('reqList').replaceChildren(...(reqs.length ? reqs.map((r) => el('div', { className: 'reqItem' },
+    el('div', {}, el('b', {}, r.nick), el('small', {}, `  ${when(r.created)} 요청 · ${r.ip || ''}`)), el('span', { className: 'grow' }),
+    el('button', { type: 'button', className: 'primary', onclick: async () => { try { await reset(r.userId); } catch (e) { alertLine(plainMsg(e)); } renderUsers(); } }, '임시 비밀번호 만들기'),
+    el('button', { type: 'button', className: 'ghost', onclick: async () => { await window.srv.adminDismiss(r.id); renderUsers(); } }, '무시')))
+    : [el('p', { className: 'hint' }, '들어온 요청이 없습니다. 비밀번호를 잊은 사람이 로그인 화면에서 "비밀번호를 잊으셨나요?"를 누르면 여기에 나타납니다.')]));
+  const term = $('userSearch').value.trim().toLowerCase();
+  const shown = users.filter((u) => !term || u.nick.toLowerCase().includes(term));
+  $('userCount').textContent = `${users.length}명`;
+  $('userTable').tBodies[0].replaceChildren(...(shown.length ? shown.map((u) => el('tr', {},
+    el('td', {}, el('b', {}, u.nick)),
+    el('td', {}, u.online ? el('span', { className: 'stTag on' }, '접속 중') : el('span', { className: 'stTag' }, '꺼짐'),
+      u.suspended ? el('span', { className: 'stTag bad' }, '정지') : null, u.mustChange ? el('span', { className: 'stTag warn' }, '임시 비밀번호') : null,
+      u.resetRequested ? el('span', { className: 'stTag warn' }, '재설정 요청') : null),
+    el('td', {}, u.online ? '지금' : when(u.lastSeen)), el('td', {}, when(u.created)), el('td', {}, String(u.rooms)),
+    el('td', { className: 'right' }, el('div', { className: 'acts' },
+      confirmButton('비밀번호 초기화', '정말 초기화?', () => reset(u.id)),
+      u.suspended ? confirmButton('정지 해제', '정말 해제?', () => window.srv.adminSuspend(u.id, false)) : confirmButton('정지', '정말 정지?', () => window.srv.adminSuspend(u.id, true), 'danger'),
+      u.online ? confirmButton('로그아웃', '정말 로그아웃?', () => window.srv.adminLogout(u.id)) : null))))
+    : [el('tr', {}, el('td', { className: 'empty', colSpan: 6 }, users.length ? '찾는 사용자가 없습니다.' : '가입한 사람이 없습니다.'))]));
+  $('roomCount').textContent = `${rooms.length}개`;
+  $('roomTable').tBodies[0].replaceChildren(...(rooms.length ? rooms.map((r) => el('tr', {},
+    el('td', {}, el('b', {}, r.name)), el('td', {}, r.isPublic ? '공개' : '비공개'), el('td', {}, r.owner || '–'),
+    el('td', {}, `${r.members}명`), el('td', {}, `${r.messages.toLocaleString('ko-KR')}건`), el('td', {}, when(r.last)),
+    el('td', { className: 'right' }, el('div', { className: 'acts' }, confirmButton('방 삭제', '대화도 모두 지움?', () => window.srv.adminDeleteRoom(r.id), 'danger')))))
+    : [el('tr', {}, el('td', { className: 'empty', colSpan: 7 }, '만들어진 방이 없습니다.'))]));
+}
+
 // ---------------- 현황 ----------------
 function renderState(s) {
   ui.state = s;
@@ -216,6 +287,7 @@ function renderState(s) {
   $('logOff').hidden = s.settings.log;
   $('dataPath').textContent = s.dataDir;
   renderUpdate();
+  if (ui.view === 'users') renderUsers();
   tick();
 }
 
@@ -228,10 +300,13 @@ async function tick() {
   $('stUsers').textContent = st ? `${st.users}명` : '–';
   $('stRooms').textContent = st ? `${st.rooms}개` : '–';
   $('stMessages').textContent = st ? `${st.messages.toLocaleString('ko-KR')}건` : '–';
+  $('stStored').textContent = st?.stored ? `${st.stored.n}개 · ${size(st.stored.bytes) || '0B'}` : '–';
   const body = $('connTable').tBodies[0];
   const conns = st ? [...st.connections].sort((a, b) => a.nick.localeCompare(b.nick, 'ko') || a.since - b.since) : [];
   body.replaceChildren(...(conns.length ? conns.map((c) => el('tr', {}, el('td', {}, el('b', {}, c.nick)), el('td', { className: 'mono' }, c.ip), versionCell(c.version), el('td', {}, duration((Date.now() - c.since) / 1000))))
     : [el('tr', {}, el('td', { className: 'empty', colSpan: 4 }, s.running ? '지금 접속한 사람이 없습니다.' : '서버가 꺼져 있습니다.'))]));
+  $('navRequests').hidden = !st?.resetRequests;
+  $('navRequests').textContent = String(st?.resetRequests || '');
   const outdated = conns.filter((c) => isOutdated(c.version));
   $('navOutdated').hidden = !outdated.length;
   $('navOutdated').textContent = String(new Set(outdated.map((c) => c.nick)).size);
@@ -243,17 +318,29 @@ async function tick() {
 // ---------------- 설정 ----------------
 function fillSettings(v) {
   $('sPort').value = v.port; $('sPassword').value = v.serverPassword; $('sLog').checked = v.log; $('sLogDays').value = v.logDays;
+  $('sFileStore').checked = v.fileStore; $('sFileMB').value = v.fileStoreMB; $('sFileDays').value = v.fileStoreDays; $('sFileTotal').value = v.fileStoreTotalMB; fileNote();
   $('sRetention').value = v.retentionDays; $('sAutoStart').checked = v.autoStart; $('sLaunch').checked = v.launchAtLogin; $('sTheme').value = v.theme;
 }
 const readSettings = () => ({
   port: Number($('sPort').value), serverPassword: $('sPassword').value.trim(), log: $('sLog').checked, logDays: Number($('sLogDays').value),
+  fileStore: $('sFileStore').checked, fileStoreMB: Number($('sFileMB').value), fileStoreDays: Number($('sFileDays').value), fileStoreTotalMB: Number($('sFileTotal').value),
   retentionDays: Number($('sRetention').value), autoStart: $('sAutoStart').checked, launchAtLogin: $('sLaunch').checked, theme: $('sTheme').value,
 });
+
+// 보관 기한을 예로 보여 준다: 오늘 보낸 파일이 언제 지워지는지
+function fileNote() {
+  const on = $('sFileStore').checked;
+  for (const id of ['sFileMB', 'sFileDays', 'sFileTotal']) $(id).disabled = !on;
+  const days = Math.max(1, Number($('sFileDays').value) || 1);
+  const today = new Date(), d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + days);
+  $('sFileNote').textContent = on ? `예) 오늘(${today.getMonth() + 1}월 ${today.getDate()}일) 보낸 ${$('sFileMB').value}MB 이하 파일은 ${d.getMonth() + 1}월 ${d.getDate()}일 0시에 지워집니다. 보관 파일이 모두 ${$('sFileTotal').value}MB를 넘으면 새 파일은 보관하지 않습니다.` : '꺼 두면 파일은 보낸 사람 PC가 켜져 있을 때만 받을 수 있습니다.';
+}
 
 function show(view) {
   ui.view = view;
   for (const t of document.querySelectorAll('.tab')) t.classList.toggle('on', t.dataset.view === view);
-  for (const v of ['home', 'log', 'update', 'settings']) $(`view-${v}`).hidden = v !== view;
+  for (const v of ['home', 'log', 'users', 'update', 'settings']) $(`view-${v}`).hidden = v !== view;
+  if (view === 'users') renderUsers();
   if (view === 'log') { loadDates(); renderLog(); }
   if (view === 'settings') { fillSettings(ui.state.settings); $('settingsMsg').textContent = ''; }
 }
@@ -273,6 +360,11 @@ async function init() {
   };
   $('btnLogFolder').onclick = $('btnOpenLogs').onclick = () => window.srv.openLogs();
   $('btnOpenData').onclick = () => window.srv.openData();
+  $('userSearch').oninput = renderUsers;
+  for (const id of ['sFileStore', 'sFileMB', 'sFileDays', 'sFileTotal']) $(id).addEventListener('input', fileNote);
+  $('btnTempCopy').onclick = () => { window.srv.copy($('tempPw').textContent); $('btnTempCopy').textContent = '복사됨'; setTimeout(() => { $('btnTempCopy').textContent = '복사'; }, 1200); };
+  $('btnTempClose').onclick = () => { $('tempBox').hidden = true; };
+  window.srv.onAdmin(() => { tick(); if (ui.view === 'users') renderUsers(); });
   const showPicked = (p) => { picked = p; $('updForm').hidden = !p; if (p) { $('updFile').textContent = `${p.name} (${size(p.size)})`; $('updVersion').value = p.version; $('updMsg').textContent = ''; } };
   $('btnUpdPick').onclick = async () => showPicked(await window.srv.pickUpdate());
   $('btnUpdCancel').onclick = () => showPicked(null);

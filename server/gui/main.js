@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { startServer } from '../src/server.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULTS = { port: 7070, serverPassword: '', retentionDays: 0, log: true, logDays: 14, autoStart: true, launchAtLogin: false, theme: 'system' };
+const DEFAULTS = { port: 7070, serverPassword: '', retentionDays: 0, log: true, logDays: 14, fileStore: true, fileStoreMB: 10, fileStoreDays: 2, fileStoreTotalMB: 2048, autoStart: true, launchAtLogin: false, theme: 'system' };
 const KEEP_RECENT = 3000;
 const VERSION = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8')).version;
 
@@ -76,6 +76,10 @@ function cleanSettings(input) {
     retentionDays: int(s.retentionDays, 0, 36500, 0),
     log: !!s.log,
     logDays: int(s.logDays, 0, 36500, DEFAULTS.logDays),
+    fileStore: !!s.fileStore,
+    fileStoreMB: int(s.fileStoreMB, 1, 500, DEFAULTS.fileStoreMB),
+    fileStoreDays: int(s.fileStoreDays, 1, 30, DEFAULTS.fileStoreDays),
+    fileStoreTotalMB: int(s.fileStoreTotalMB, 10, 1_000_000, DEFAULTS.fileStoreTotalMB),
     autoStart: !!s.autoStart,
     launchAtLogin: !!s.launchAtLogin,
     theme: ['system', 'light', 'dark'].includes(s.theme) ? s.theme : 'system',
@@ -115,6 +119,8 @@ async function startSrv() {
     s = startServer({
       port: settings.port, dbPath: path.join(dataDir(), 'sarangbang.db'), serverPassword: settings.serverPassword, retentionDays: settings.retentionDays,
       log: { enabled: settings.log, dir: logsDir(), days: settings.logDays, echo: false, sink: onLog },
+      files: { dir: path.join(dataDir(), 'files'), enabled: settings.fileStore, maxMB: settings.fileStoreMB, days: settings.fileStoreDays, totalMB: settings.fileStoreTotalMB },
+      onAdmin: (e) => { push('admin', e); if (e.kind === 'reset-request' && win && !win.isFocused()) win.flashFrame(true); },
       updatesDir: updatesDir(),
     });
     await s.ready;
@@ -199,7 +205,7 @@ async function setup() {
     saveSettings();
     nativeTheme.themeSource = settings.theme;
     try { app.setLoginItemSettings({ openAtLogin: settings.launchAtLogin }); } catch { /* 지원하지 않는 환경 */ }
-    const needRestart = ['port', 'serverPassword', 'retentionDays', 'log', 'logDays'].some((k) => before[k] !== settings[k]);
+    const needRestart = ['port', 'serverPassword', 'retentionDays', 'log', 'logDays', 'fileStore', 'fileStoreMB', 'fileStoreDays', 'fileStoreTotalMB'].some((k) => before[k] !== settings[k]);
     const wasRunning = !!server;
     if (wasRunning && needRestart) { await stopSrv('restart'); await startSrv(); }
     pushState();
@@ -212,6 +218,16 @@ async function setup() {
     return { path: file, name: path.basename(file), size: fs.statSync(file).size, version: guessVersion(path.basename(file)) };
   });
   ipcMain.handle('update:register', async (_e, input) => { const u = await registerUpdate(input || {}); pushState(); return u; });
+  // 사용자·방 관리: 서버가 켜져 있을 때만
+  const admin = (fn) => (_e, ...args) => { if (!server) throw new Error('서버가 꺼져 있습니다.'); return fn(server.admin, ...args); };
+  ipcMain.handle('admin:users', admin((a) => a.users()));
+  ipcMain.handle('admin:requests', admin((a) => a.requests()));
+  ipcMain.handle('admin:rooms', admin((a) => a.rooms()));
+  ipcMain.handle('admin:resetPassword', admin((a, id) => a.resetPassword(Number(id))));
+  ipcMain.handle('admin:suspend', admin((a, id, on) => a.setSuspended(Number(id), !!on)));
+  ipcMain.handle('admin:logout', admin((a, id) => a.logout(Number(id))));
+  ipcMain.handle('admin:dismiss', admin((a, id) => a.dismissRequest(Number(id))));
+  ipcMain.handle('admin:deleteRoom', admin((a, id) => a.deleteRoom(Number(id))));
   ipcMain.handle('update:clear', () => { clearUpdate(); pushState(); return null; });
   ipcMain.handle('log:recent', () => recent);
   ipcMain.handle('log:dates', () => logDates());

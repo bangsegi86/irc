@@ -393,3 +393,178 @@ test('서버를 끌 때 접속자에게 이유를 알린다', async () => {
   await srv.close({ reason: 'restart' });
   assert.equal((await got).reason, 'restart');
 });
+
+test('비밀번호 변경·재설정 요청·관리자 초기화(임시 비밀번호): 임시로 들어오면 바꿔야 하고, 기록에 비밀번호가 남지 않는다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sb-admin-'));
+  const events = [];
+  const srv = startServer({ port: 0, host: '127.0.0.1', log: { enabled: true, dir, echo: false }, onAdmin: (e) => events.push(e) });
+  await srv.ready;
+  const open = async () => { const ws = new WebSocket(`ws://127.0.0.1:${srv.port}`); await new Promise((r) => ws.once('open', r)); let id = 1; const wait = new Map(); const ev = [];
+    ws.on('message', (d, bin) => { if (bin) return; const m = JSON.parse(d.toString()); if (wait.has(m.id)) wait.get(m.id)(m); else ev.push(m); });
+    return { ws, ev, req: (t, body = {}) => new Promise((res) => { const n = id++; wait.set(n, res); ws.send(JSON.stringify({ t, id: n, ...body })); }) }; };
+
+  const a = await open();
+  const reg = await a.req('register', { nick: '잊는사람', password: 'oldpass' });
+  assert.equal(reg.mustChange, false);
+  assert.equal((await a.req('password.change', { current: 'wrong', password: 'newpass' })).code, 'bad_password_current');
+  assert.equal((await a.req('password.change', { current: 'oldpass', password: 'oldpass' })).code, 'same_password');
+  assert.equal((await a.req('password.change', { current: 'oldpass', password: 'mypass1' })).t, 'ok');
+
+  // 로그인 없이 재설정 요청(없는 닉네임이어도 같은 대답)
+  const b = await open();
+  assert.equal((await b.req('password.forgot', { nick: '잊는사람' })).t, 'ok');
+  assert.equal((await b.req('password.forgot', { nick: '잊는사람' })).t, 'ok', '두 번 요청해도 한 건');
+  assert.equal((await b.req('password.forgot', { nick: '없는사람' })).t, 'ok');
+  assert.deepEqual(srv.admin.requests().map((r) => r.nick), ['잊는사람']);
+  assert.deepEqual(events, [{ kind: 'reset-request', nick: '잊는사람' }]);
+  assert.equal(srv.status().resetRequests, 1);
+
+  // 관리자가 초기화 → 접속 중이던 사람은 이유와 함께 끊기고, 자동 로그인도 막힌다
+  const { temp } = srv.admin.resetPassword(reg.user.id);
+  assert.match(temp, /^[A-HJ-NP-Z2-9]{6}$/);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.deepEqual(a.ev.find((e) => e.t === 'account.kicked'), { t: 'account.kicked', reason: 'reset' });
+  assert.equal(a.ws.readyState, WebSocket.CLOSED);
+  assert.equal(srv.admin.requests().length, 0, '요청이 처리됨');
+  const c = await open();
+  assert.equal((await c.req('login', { token: reg.token })).code, 'bad_token');
+  assert.equal((await c.req('login', { nick: '잊는사람', password: 'mypass1' })).code, 'bad_login');
+  const tempLogin = await c.req('login', { nick: '잊는사람', password: temp });
+  assert.equal(tempLogin.mustChange, true);
+  assert.equal((await c.req('password.change', { password: 'brandnew' })).wasTemporary, true, '임시 비밀번호일 때는 지금 비밀번호를 묻지 않음');
+  const d = await open();
+  assert.equal((await d.req('login', { nick: '잊는사람', password: 'brandnew' })).mustChange, false);
+
+  // 정지 → 접속 중이면 끊기고 로그인 불가, 해제하면 다시 가능
+  srv.admin.setSuspended(reg.user.id, true);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(d.ev.find((e) => e.t === 'account.kicked').reason, 'suspended');
+  const e = await open();
+  assert.equal((await e.req('login', { nick: '잊는사람', password: 'brandnew' })).code, 'suspended');
+  assert.equal(srv.admin.users().find((u) => u.nick === '잊는사람').suspended, true);
+  srv.admin.setSuspended(reg.user.id, false);
+  const relog = await e.req('login', { nick: '잊는사람', password: 'brandnew' });
+  assert.equal(relog.t, 'ok');
+
+  // 강제 로그아웃: 끊기고 자동 로그인 정보가 무효
+  srv.admin.logout(reg.user.id);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(e.ev.find((x) => x.t === 'account.kicked').reason, 'logout');
+  const f = await open();
+  assert.equal((await f.req('login', { token: relog.token })).code, 'bad_token');
+
+  // 방 삭제: 구성원에게 알리고 대화도 지운다
+  const g = await open();
+  const owner = await g.req('register', { nick: '방주인', password: 'pass1234' });
+  const { room } = await g.req('room.create', { name: '지울방', isPublic: true });
+  await g.req('msg.send', { roomId: room.id, text: '곧 사라질 글' });
+  assert.equal(srv.admin.rooms().find((r) => r.name === '지울방').messages, 1);
+  srv.admin.deleteRoom(room.id);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(g.ev.find((x) => x.t === 'room.left'), { t: 'room.left', roomId: room.id, reason: 'deleted' });
+  assert.equal(srv.admin.rooms().length, 0);
+  assert.equal((await g.req('history', { roomId: room.id })).code, 'not_member');
+  assert.ok(srv.admin.users().find((u) => u.nick === '방주인').lastSeen >= owner.user.id);
+
+  for (const x of [a, b, c, d, e, f, g]) x.ws.close();
+  await srv.close();
+  const logText = readFileSync(join(dir, readdirSync(dir)[0]), 'utf8');
+  for (const k of ['[비밀번호 변경]', '[비밀번호 재설정 요청]', '[관리자: 비밀번호 초기화]', '[관리자: 계정 정지]', '[관리자: 정지 해제]', '[관리자: 강제 로그아웃]', '[관리자: 방 삭제]']) assert.ok(logText.includes(k), k);
+  for (const secret of [temp, 'oldpass', 'mypass1', 'brandnew']) assert.ok(!logText.includes(secret), `기록에 비밀번호가 남으면 안 됨: ${secret}`);
+});
+
+test('작은 파일 서버 보관: 보낸 사람이 꺼져도 받고, 보낸 날짜 기준 2일 뒤 0시에 지워진다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sb-files-'));
+  const logDir = mkdtempSync(join(tmpdir(), 'sb-files-log-'));
+  let clockNow = new Date(2026, 11, 23, 15, 30).getTime(); // 12월 23일 오후 3시 30분
+  const srv = startServer({ port: 0, host: '127.0.0.1', files: { dir, maxMB: 1, days: 2, totalMB: 2 }, clock: () => clockNow, log: { enabled: true, dir: logDir, echo: false } });
+  await srv.ready;
+  const base = `http://127.0.0.1:${srv.port}`;
+  const open = async () => { const ws = new WebSocket(`ws://127.0.0.1:${srv.port}`); await new Promise((r) => ws.once('open', r)); let id = 1; const wait = new Map(); const ev = [];
+    ws.on('message', (d, bin) => { if (bin) return; const m = JSON.parse(d.toString()); if (wait.has(m.id)) wait.get(m.id)(m); else ev.push(m); });
+    return { ws, ev, req: (t, body = {}) => new Promise((res) => { const n = id++; wait.set(n, res); ws.send(JSON.stringify({ t, id: n, ...body })); }) }; };
+  const put = (msgId, token, body) => fetch(`${base}/files/${msgId}`, { method: 'PUT', headers: { authorization: `Bearer ${token}` }, body });
+  const get = (msgId, token) => fetch(`${base}/files/${msgId}`, { headers: { authorization: `Bearer ${token}` } });
+
+  const a = await open(), b = await open(), c = await open();
+  const ra = await a.req('register', { nick: '보내미', password: 'pass1234' });
+  const rb = await b.req('register', { nick: '받으미', password: 'pass1234' });
+  const rc = await c.req('register', { nick: '남남', password: 'pass1234' });
+  assert.deepEqual(ra.fileStore, { maxBytes: 1024 * 1024, days: 2 });
+  const { room } = await a.req('room.create', { name: '보관방' });
+  await a.req('room.invite', { roomId: room.id, nick: '받으미' });
+  const inv = await new Promise((r) => { const t = setInterval(() => { const e = b.ev.find((x) => x.t === 'invite'); if (e) { clearInterval(t); r(e); } }, 20); });
+  await b.req('invite.accept', { inviteId: inv.invite.id });
+
+  const content = randomBytes(300_000);
+  const { msg } = await a.req('msg.send', { roomId: room.id, file: { fileId: 'f1', name: '회의록.pdf', size: content.length, mime: 'application/pdf' } });
+  // 올리기 권한·크기 확인
+  assert.equal((await put(msg.id, 'nope', content)).status, 401);
+  assert.equal((await put(msg.id, rb.token, content)).status, 403, '보낸 사람만 올릴 수 있음');
+  assert.equal((await put(msg.id, ra.token, content.subarray(0, 1000))).status, 400, '크기가 다르면 거절');
+  const up = await put(msg.id, ra.token, content);
+  assert.equal(up.status, 200);
+  const expires = new Date(2026, 11, 25, 0, 0).getTime(); // 25일 0시
+  assert.equal((await up.json()).stored.expires, expires);
+  assert.equal((await put(msg.id, ra.token, content)).status, 409, '두 번 올리지 않음');
+  // 방 사람들에게 보관 알림, 대화 기록에도 표시
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(b.ev.find((e) => e.t === 'msg.file'), { t: 'msg.file', msgId: msg.id, stored: { expires } });
+  const hist = await b.req('history', { roomId: room.id });
+  assert.deepEqual(hist.messages.find((m) => m.id === msg.id).file.stored, { expires });
+
+  // 보낸 사람이 나가도(접속 끊김) 받을 수 있음
+  a.ws.close();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal((await b.req('file.request', { msgId: msg.id })).code, 'sender_offline');
+  const got = await get(msg.id, rb.token);
+  assert.equal(got.status, 200);
+  assert.ok(Buffer.from(await got.arrayBuffer()).equals(content), '받은 내용이 원본과 같아야 함');
+  assert.equal((await get(msg.id, rc.token)).status, 403, '방 사람이 아니면 못 받음');
+  assert.equal(srv.status().stored.n, 1);
+
+  // 너무 큰 파일, 전체 한도
+  const big = await (async () => { const a2 = await open(); const r = await a2.req('login', { nick: '보내미', password: 'pass1234' }); return { a2, token: r.token }; })();
+  const { msg: bigMsg } = await big.a2.req('msg.send', { roomId: room.id, file: { fileId: 'f2', name: '큰.zip', size: 2 * 1024 * 1024, mime: '' } });
+  assert.equal((await put(bigMsg.id, big.token, Buffer.alloc(2 * 1024 * 1024))).status, 413);
+  const ids = [];
+  for (let i = 0; i < 6; i++) ids.push((await big.a2.req('msg.send', { roomId: room.id, file: { fileId: `g${i}`, name: `${i}.bin`, size: 400_000, mime: '' } })).msg.id);
+  const codes = [];
+  for (const id of ids) codes.push((await put(id, big.token, Buffer.alloc(400_000))).status);
+  assert.ok(codes.includes(507), `전체 한도(2MB)를 넘으면 거절: ${codes}`);
+
+  // 24일 23시 59분: 아직 있음 → 25일 0시: 지워짐
+  clockNow = new Date(2026, 11, 24, 23, 59).getTime();
+  srv.sweepStored();
+  assert.equal((await get(msg.id, rb.token)).status, 200);
+  clockNow = expires;
+  assert.equal((await get(msg.id, rb.token)).status, 404, '기한이 되면 바로 못 받음');
+  srv.sweepStored();
+  assert.ok(!readdirSync(dir).includes(`${msg.id}.bin`), '파일이 지워져야 함');
+  assert.equal((await b.req('history', { roomId: room.id })).messages.find((m) => m.id === msg.id).file.stored, undefined);
+  assert.equal(srv.status().stored.n, 0);
+
+  // 방이 지워지면 보관 파일도 지움
+  clockNow = new Date(2026, 11, 26, 9, 0).getTime();
+  const { msg: m3 } = await big.a2.req('msg.send', { roomId: room.id, file: { fileId: 'f3', name: '사진.png', size: 1000, mime: 'image/png' } });
+  assert.equal((await put(m3.id, big.token, Buffer.alloc(1000))).status, 200);
+  srv.admin.deleteRoom(room.id);
+  assert.ok(!readdirSync(dir).includes(`${m3.id}.bin`));
+
+  await srv.close();
+  const logText = readFileSync(join(logDir, readdirSync(logDir)[0]), 'utf8');
+  for (const k of ['[파일 서버 보관]', '[파일 서버에서 받기]', '[보관 파일 삭제]']) assert.ok(logText.includes(k), k);
+  assert.ok(!logText.includes('회의록'), '파일 이름은 기록에 남기지 않음');
+});
+
+test('파일 보관을 끄면 올리기를 거절하고, 정책도 알리지 않는다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sb-files-off-'));
+  const srv = startServer({ port: 0, host: '127.0.0.1', files: { dir, enabled: false } });
+  await srv.ready;
+  const ws = new WebSocket(`ws://127.0.0.1:${srv.port}`); await new Promise((r) => ws.once('open', r));
+  const reply = await new Promise((r) => { ws.on('message', (d) => { const m = JSON.parse(d.toString()); if (m.id === 1) r(m); }); ws.send(JSON.stringify({ t: 'register', id: 1, nick: '끈사람', password: 'pass1234' })); });
+  assert.equal(reply.fileStore, null);
+  const res = await fetch(`http://127.0.0.1:${srv.port}/files/1`, { method: 'PUT', headers: { authorization: `Bearer ${reply.token}` }, body: 'x' });
+  assert.equal(res.status, 404);
+  await srv.close();
+});
