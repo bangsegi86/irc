@@ -2,7 +2,7 @@
 
 개인 PC에서 켜는 IRC형 채팅. 서버는 글자 메시지만 보관하고, 파일·이미지는 서버에 저장하지 않습니다. 두 PC가 직접 주고받고(P2P), 직접 연결이 안 되면 서버를 통과만 시켜 넘깁니다.
 
-설계 문서: [docs/DESIGN.md](docs/DESIGN.md)
+설계 문서: [docs/DESIGN.md](docs/DESIGN.md) · Claude Code 작업 안내: [CLAUDE.md](CLAUDE.md)
 
 ## 준비물
 
