@@ -48,6 +48,8 @@ const ICONS = {
   chat: '<path d="M4 5h16v11H9l-5 4z"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/>',
   reply: '<path d="M9 7 4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 6 6v1"/>',
+  folder: '<path d="M3 6h6l2 2.5h10V19H3z"/>',
+  again: '<path d="M12 4v10M8 10.5l4 4 4-4M5 19h14"/>',
   cloud: '<path d="M7 18a4.5 4.5 0 0 1-.6-9 6 6 0 0 1 11.4 1.6A3.8 3.8 0 0 1 17.5 18z"/>',
   file: '<path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/>',
   image: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m4 18 5.5-5 4 3.5 2.5-2L20 18"/>',
@@ -1156,27 +1158,40 @@ async function renderFile(msg, box, allowAuto) {
   const mine = msg.from.id === state.me.id;
   const isImage = f.mime.startsWith('image/');
   const local = await window.api.localFile(f.fileId);
-  const label = el('div', { className: 'fname' }, icon(isImage ? 'image' : 'file', 20), el('span', {}, f.name), el('small', {}, fmtSize(f.size)));
   const status = el('div', { className: 'status' });
   const tag = storeTag(msg);
+  // 한 줄 카드: [아이콘] 이름 / 크기·보관 기한 [버튼]. 사진은 위에 작게 보여 주고 같은 줄을 아래에 붙인다
+  const open = () => window.api.openFile(f.fileId);
+  const line = (...buttons) => el('div', { className: 'fline' }, icon(isImage ? 'image' : 'file', 20),
+    el('div', { className: 'finfo' },
+      el('div', { className: 'fname', title: f.name }, el('span', local ? { className: 'canOpen', onclick: open } : {}, f.name)),
+      el('div', { className: 'fmeta' }, el('small', {}, fmtSize(f.size)), tag, status)),
+    buttons.length ? el('div', { className: 'row' }, ...buttons) : null);
+  const iconButton = (name, label, title, onclick) => el('button', { className: 'fIcon', ariaLabel: label, title, onclick }, icon(name, 17));
+  box.classList.toggle('photo', !!(local && isImage));
 
   if (local) {
-    const open = () => window.api.openFile(f.fileId);
-    box.replaceChildren(label);
-    if (tag) box.append(tag);
-    if (isImage) box.append(el('img', { src: local.url, alt: f.name, title: '눌러서 열기', onclick: open, onload: keepBottom }));
-    box.append(el('div', { className: 'row' }, el('button', { onclick: open }, '열기'), el('button', { onclick: () => window.api.showFile(f.fileId) }, '폴더 보기'),
-      mine ? null : el('button', { title: storedValid(f) ? '서버에서 한 번 더 받습니다(새 이름으로 저장)' : '보낸 사람 PC에서 한 번 더 받습니다(새 이름으로 저장)', onclick: () => download(msg, box) }, '다시 받기')));
+    const again = storedValid(f) ? '다시 받기: 서버에서 한 번 더 받습니다(새 이름으로 저장)' : '다시 받기: 보낸 사람 PC에서 한 번 더 받습니다(새 이름으로 저장)';
+    box.replaceChildren(
+      ...(isImage ? [el('img', { src: local.url, alt: f.name, title: '눌러서 크게 보기', tabIndex: 0, role: 'button', onclick: open, onload: keepBottom })] : []),
+      line(...(isImage ? [] : [el('button', { onclick: open }, '열기')]), // 사진은 사진을 누르면 열린다
+        iconButton('folder', '폴더 보기', '폴더 보기', () => window.api.showFile(f.fileId)),
+        ...(mine ? [] : [iconButton('again', '다시 받기', again, () => download(msg, box))])));
     return;
   }
   const senderOnline = mine || !!state.users.get(msg.from.id)?.online;
   if (mine && !storedValid(f)) {
-    status.textContent = '이 PC에 원본 파일이 없어 다른 사람이 받을 수 없습니다.';
-    box.replaceChildren(label, status);
+    status.textContent = '이 PC에 원본이 없어 보낼 수 없음';
+    status.title = '이 PC에 원본 파일이 없어 다른 사람이 받을 수 없습니다.';
+    box.replaceChildren(line());
     return;
   }
-  if (!storedValid(f) && !senderOnline) status.textContent = f.stored ? `서버 보관 기간(${fmtExpiry(f.stored.expires)})이 끝났습니다. 보낸 사람이 접속해 있을 때 받을 수 있습니다.` : '보낸 사람이 접속해 있을 때 받을 수 있습니다.';
-  box.replaceChildren(label, ...(tag ? [tag] : []), status, el('div', { className: 'row' }, el('button', { onclick: () => download(msg, box) }, '받기')));
+  const ready = storedValid(f) || senderOnline;
+  if (!ready) {
+    status.textContent = '보낸 사람이 접속하면 받을 수 있음';
+    if (f.stored) status.title = `서버 보관 기간(${fmtExpiry(f.stored.expires)})이 끝났습니다.`;
+  }
+  box.replaceChildren(line(el('button', { className: ready ? 'get' : '', onclick: () => download(msg, box) }, '받기')));
   if (allowAuto && isImage && f.size <= AUTO_IMAGE_MAX && !mine && (storedValid(f) || senderOnline)) download(msg, box, true);
 }
 
@@ -1189,9 +1204,9 @@ const auth = () => ({ server: localStorage.getItem('sb.url'), token: localStorag
 // 카드에 붙는 한 줄: 올리는 중 / 보관됨(언제까지) / 보관 못 함
 function storeTag(msg) {
   const up = state.uploads.get(msg.id);
-  if (up?.error) return el('div', { className: 'storeTag bad' }, icon('cloud', 14), up.error);
-  if (up) return el('div', { className: 'storeTag' }, icon('cloud', 14), `서버에 보관하는 중… ${Math.floor((up.sent / Math.max(up.total, 1)) * 100)}%`);
-  if (storedValid(msg.file)) return el('div', { className: 'storeTag ok', title: '보낸 사람이 꺼져 있어도 이 날짜까지 받을 수 있습니다' }, icon('cloud', 14), `서버에 보관됨 · ${fmtExpiry(msg.file.stored.expires)}까지`);
+  if (up?.error) return el('div', { className: 'storeTag bad', title: up.error }, icon('cloud', 13), '서버에 보관 안 됨 · 이 PC가 켜져 있어야 받음');
+  if (up) return el('div', { className: 'storeTag' }, icon('cloud', 13), `서버에 보관 중 ${Math.floor((up.sent / Math.max(up.total, 1)) * 100)}%`);
+  if (storedValid(msg.file)) return el('div', { className: 'storeTag ok', title: '서버에 보관됨: 보낸 사람이 꺼져 있어도 이때까지 받을 수 있습니다' }, icon('cloud', 13), `${fmtExpiry(msg.file.stored.expires)}까지 보관`);
   return null;
 }
 function refreshFileBox(msgId) {
@@ -1588,7 +1603,7 @@ function wire() {
     if (!up || up.error) return;
     up.sent = sent; up.total = total;
     const t = state.fileBoxes.get(msgId)?.querySelector('.storeTag');
-    if (t) t.lastChild.textContent = `서버에 보관하는 중… ${Math.floor((sent / Math.max(total, 1)) * 100)}%`;
+    if (t) t.lastChild.textContent = `서버에 보관 중 ${Math.floor((sent / Math.max(total, 1)) * 100)}%`;
   });
   window.api.onFetchProgress(({ msgId, received, total }) => {
     const box = state.fileBoxes.get(msgId);
