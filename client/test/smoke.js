@@ -352,7 +352,7 @@ async function run() {
   await b.next('file.ack');
   b.emit('file.end', { transferId: offer.transferId });
   await until(() => js(win, `[...document.querySelectorAll('.file img')].some((i) => i.naturalWidth === 300)`), '받은 이미지 표시');
-  assert.ok(fs.readFileSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경.png')).equals(png), '저장된 이미지가 원본과 같아야 함');
+  assert.equal(fs.existsSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경.png')), false, '저절로 받은 사진은 다운로드 폴더에 저장하지 않음');
   await shot(win, 'main.png');
 
   // 6-2. 이미 받은 파일도 '다시 받기'로 한 번 더 받을 수 있다(새 이름으로 저장)
@@ -365,8 +365,8 @@ async function run() {
   b.ws.send(Buffer.concat([head2, png]));
   await b.next('file.ack');
   b.emit('file.end', { transferId: offer2.transferId });
-  await until(() => fs.existsSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경 (1).png')), '다시 받은 파일 저장');
-  assert.ok(fs.readFileSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경 (1).png')).equals(png), '다시 받은 파일도 원본과 같아야 함');
+  await until(() => fs.existsSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경.png')), '다시 받은 파일 저장');
+  assert.ok(fs.readFileSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경.png')).equals(png), '다시 받은 파일도 원본과 같아야 함');
   await until(() => js(win, `[...document.querySelectorAll('.file.photo img')].some((i) => i.naturalWidth === 300) && !document.querySelector('.file .bar')`), '다시 받은 뒤 사진 복귀');
 
   // 7. 1:1 대화: 기본은 본 창 안에서 열린다

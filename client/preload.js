@@ -31,6 +31,8 @@ contextBridge.exposeInMainWorld('api', {
   openFile: call('file:open'),
   showFile: call('file:show'),
   saveCopy: call('file:saveCopy'),
+  savePhotos: call('file:savePhotos'),
+  showSaved: call('file:showSaved'),
   copyText: call('clipboard:write'),
   appInfo: call('app:info'),
   downloadUpdate: call('update:download'),

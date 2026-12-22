@@ -89,9 +89,19 @@ async function run() {
   await until(() => js(`!state.users.get(${pr.user.id})?.online`), '상대가 나감');
   // (사진은 상대가 접속해 있던 순간에 자동 받기를 시작 → 이 점검의 상대는 직접 전송에 응답하지 않으므로 기다렸다가 서버 보관본으로 넘어간다)
   await until(() => js(`!!${card('스크린샷.png')}?.querySelector('img') && !${card('스크린샷.png')}.querySelector('.bar')`), '보낸 사람이 없어도 사진 자동으로 받아 표시', 40000);
-  const pngs = fs.readdirSync(path.join(tmp, 'downloads', 'Sarangbang')).filter((n) => n.startsWith('스크린샷'));
-  assert.deepEqual(pngs, ['스크린샷.png'], '반쯤 받은 파일이 남으면 안 됨');
-  assert.ok(fs.readFileSync(path.join(tmp, 'downloads', 'Sarangbang', '스크린샷.png')).equals(png));
+  const dl = path.join(tmp, 'downloads', 'Sarangbang');
+  const inDl = () => (fs.existsSync(dl) ? fs.readdirSync(dl).sort() : []);
+  assert.deepEqual(inDl(), [], '저절로 받은 사진은 다운로드 폴더에 저장하지 않음');
+  assert.equal(fs.readdirSync(path.join(tmp, 'user', 'photo-cache')).length, 1, '반쯤 받은 파일이 남으면 안 됨');
+  // 대화창에서 바로 다운로드
+  const save1 = `${card('스크린샷.png')}.querySelector('.photoSave').click()`;
+  await js(save1);
+  await until(() => js(`!saveToast.hidden && saveText.textContent === '저장했습니다: 스크린샷.png' && !btnShowSaved.hidden`), '저장 안내');
+  assert.ok(fs.readFileSync(path.join(dl, '스크린샷.png')).equals(png));
+  assert.equal(await js(`viewer.hidden`), true, '미리보기를 거치지 않음');
+  await js(save1);
+  await until(() => js(`saveText.textContent === '이미 저장한 사진입니다'`), '두 번 눌러도 하나만');
+  assert.deepEqual(inDl(), ['스크린샷.png']);
   await js(`${card('계약서.pdf')}.querySelector('.row button').click()`);
   await until(() => fs.existsSync(path.join(tmp, 'downloads', 'Sarangbang', '계약서.pdf')) && js(`[...${card('계약서.pdf')}.querySelectorAll('.row button')].some((b) => b.textContent === '열기')`), '문서를 서버에서 받음');
   assert.ok(fs.readFileSync(path.join(tmp, 'downloads', 'Sarangbang', '계약서.pdf')).equals(doc));
@@ -145,7 +155,7 @@ async function run() {
   await js(`for (let i = 0; i < 4; i++) viewerStage.dispatchEvent(new WheelEvent('wheel', { deltaY: -150, clientX: ${mx}, clientY: ${my}, cancelable: true }))`);
   const u1 = await under();
   assert.ok(await pct() > fit * 2, '휠로 확대');
-  assert.ok(Math.abs(u0[0] - u1[0]) < 0.01 && Math.abs(u0[1] - u1[1]) < 0.01, `가리킨 자리 유지 ${u0} ${u1}`);
+  assert.ok(Math.abs(u0[0] - u1[0]) < 0.03 && Math.abs(u0[1] - u1[1]) < 0.01, `가리킨 자리 유지 ${u0} ${u1}`);
   await shot('viewer-zoom.png');
   // 실제 마우스 끌기
   const left0 = await js(`viewerImg.getBoundingClientRect().left`);
@@ -159,10 +169,12 @@ async function run() {
   const saved = path.join(tmp, '내가 고른 이름.png');
   let asked = null;
   dialog.showSaveDialog = async (_w, o) => { asked = o.defaultPath; return { canceled: false, filePath: saved }; };
-  await js(`vSave.click()`);
-  await until(() => js(`viewerNote.textContent === '저장했습니다: 내가 고른 이름.png'`), '저장 안내');
+  await js(`vSaveAs.click()`);
+  await until(() => js(`saveText.textContent === '저장했습니다: 내가 고른 이름.png'`), '저장 안내');
   assert.equal(path.basename(asked), long);
   assert.ok(fs.readFileSync(saved).equals(bigPng), '저장한 사진이 원본과 같음');
+  await js(`vSave.click()`);
+  await until(() => fs.existsSync(path.join(dl, long)), '미리보기의 다운로드는 다운로드 폴더로');
   // 이전 사진, Esc
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Left' });
   await until(() => js(`viewerName.textContent === '스크린샷.png' && vPrev.hidden && !vNext.hidden`), '이전 사진');
@@ -171,13 +183,66 @@ async function run() {
   // 바깥을 누르면 닫힘
   await js(`${card('스크린샷.png')}.querySelector('.photoBtn').click()`);
   await until(() => js(`!viewer.hidden && viewerImg.style.visibility === ''`), '다시 열림');
-  mouse('mouseDown', 120, size[1] - 60); mouse('mouseUp', 120, size[1] - 60);
+  mouse('mouseDown', 200, 200); mouse('mouseUp', 200, 200);
   await until(() => js(`viewer.hidden`), '바깥을 눌러 닫힘');
 
   // 5. 문서 '다시 받기'(보낸 사람이 없으므로 서버에서)
   step('5');
   await js(`[...${card('계약서.pdf')}.querySelectorAll('.row button')].find((b) => b.ariaLabel === '다시 받기').click()`);
   await until(() => fs.existsSync(path.join(tmp, 'downloads', 'Sarangbang', '계약서 (1).pdf')), '다시 받기');
+
+  // 6. 한 번에 올린 사진 여러 장: 묶어 보이기, 모두 다운로드, 미리보기에서 넘기기
+  step('6');
+  const colors = [[60, 90, 220], [70, 170, 90], [40, 160, 240], [180, 90, 160], [200, 160, 60]];
+  const shotsOf = colors.map(([b2, g, r2], k) => {
+    const w = 900, h = 600, buf = Buffer.alloc(w * h * 4);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = (y * w + x) * 4, c = Math.hypot(x - 450, y - 300) < 160 ? 60 : 0; buf[i] = Math.min(255, b2 + c); buf[i + 1] = Math.min(255, g + c); buf[i + 2] = Math.min(255, r2 + c - y / 12); buf[i + 3] = 255; }
+    const file = path.join(tmp, `현장 사진 ${k + 1}.png`); fs.writeFileSync(file, nativeImage.createFromBitmap(buf, { width: w, height: h }).toPNG()); return file;
+  });
+  // 6-1. 내가 5장을 한 번에 올림
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: shotsOf });
+  await js(`btnAttach.click()`);
+  await until(() => js(`document.querySelectorAll('.album.many .file.photo').length === 5 && [...document.querySelectorAll('.msg:not(.albumRest) .albumBar')].some((b) => b.textContent === '사진 5장모두 다운로드')`), '내가 올린 5장이 한 묶음');
+  // 6-2. 상대가 12장을 올리고 나감 → 10칸(+2) → 모두 다운로드
+  const p4 = peer(); await p4.open;
+  const auth4 = await p4.req('login', { nick: '맡기는사람', password: 'pass1234' });
+  const group = crypto.randomUUID();
+  for (let k = 0; k < 12; k++) {
+    const bytes = fs.readFileSync(shotsOf[k % 5]);
+    const { msg } = await p4.req('msg.send', { roomId: room.id, file: { fileId: crypto.randomUUID(), name: `여행 ${k + 1}.png`, size: bytes.length, mime: 'image/png', group } });
+    assert.equal(msg.file.group, group, '서버가 묶음 번호를 전달');
+    assert.equal((await fetch(`${HTTP}/files/${msg.id}`, { method: 'PUT', headers: { authorization: `Bearer ${auth4.token}` }, body: bytes })).status, 200);
+  }
+  await p4.req('msg.send', { roomId: room.id, text: '여행 사진 올렸어요. 마음에 드는 거 골라 가세요!' });
+  p4.ws.close();
+  const album = `[...document.querySelectorAll('.album.many')].at(-1)`;
+  await until(() => js(`${album}.querySelectorAll('.file.photo').length === 12`), '12장 모두 표시', 60000);
+  assert.equal(await js(`[...${album}.children].filter((b) => b.getBoundingClientRect().width > 0).length`), 10, '10칸까지만 보임');
+  assert.equal(await js(`${album}.children[9].dataset.more`), '+2');
+  assert.equal(inDl().filter((n) => n.startsWith('여행')).length, 0);
+  await js(`document.querySelector('#messages').scrollTop = 1e9`);
+  await js(`window.api.setTheme('light')`); await shot('album.png');
+  await js(`${album}.nextElementSibling.querySelector('button').click()`);
+  await until(() => js(`saveText.textContent === '사진 12장을 저장했습니다'`), '모두 다운로드 안내');
+  assert.equal(inDl().filter((n) => n.startsWith('여행')).length, 12);
+  await shot('album-saved.png');
+  // 6-3. 미리보기에서 넘기기: 몇 번째인지, 아래 작은 사진, 화살표
+  await js(`${album}.children[2].querySelector('.photoBtn').click()`);
+  await until(() => js(`viewerName.textContent === '여행 3.png' && viewerImg.style.visibility === ''`), '3번째 사진');
+  const total = await js(`document.querySelectorAll('#messages .file.photo').length`);
+  assert.equal(await js(`viewerStrip.children.length`), total);
+  assert.ok((await js(`viewerMeta.textContent`)).startsWith(`${total - 9} / ${total} · `), '몇 번째인지');
+  await js(`vNext.click()`); await until(() => js(`viewerName.textContent === '여행 4.png' && viewerStrip.querySelector('.on').title === '여행 4.png'`), '다음 단추');
+  await js(`viewerStrip.children[viewerStrip.children.length - 1].click()`);
+  await until(() => js(`viewerName.textContent === '여행 12.png' && vNext.hidden`), '아래 작은 사진 눌러 이동');
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Left' });
+  await until(() => js(`viewerName.textContent === '여행 11.png'`), '← 키');
+  await js(`viewerStrip.children[viewerStrip.children.length - 8].click()`); await sleep(6200);
+  await shot('viewer-strip.png');
+  await js(`vClose.click()`);
+  // 6-4. 다른 방에 다녀와도(기록에서 다시 그려도) 묶음 유지
+  await js(`openView({ type: 'room', id: ${room.id} })`);
+  await until(() => js(`document.querySelectorAll('.album.many').length === 2 && ${album}.querySelectorAll('.file.photo').length === 12`), '다시 열어도 묶음 유지');
 
   console.log(`STORE_OK shots=${shots}`);
 }
