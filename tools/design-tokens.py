@@ -40,4 +40,11 @@ if __name__ == '__main__':
             bad += not ok
             if not ok: print(f'{name} {a} on {b}: {r:.2f}  ← 부족')
         print(name, '최저', min(f"{ratio(t[a], t[b]):.2f} {a}/{b}" for a, b in PAIRS), '| 흰 글자/뱃지', f"{ratio('#FFFFFF', t['badge']):.2f}", '| 접속점/바탕(3:1 기준)', f"{ratio(t['on'], t['side']):.2f}")
+    # 0.15 사람마다 이름 색: 대화 바탕·마우스 올림·호출 바탕 위에서
+    NAMES = {'어두운': (['#F9A8D4', '#FCA5A5', '#FDBA74', '#FCD34D', '#86EFAC', '#5EEAD4', '#67E8F9', '#C4B5FD'], DARK),
+             '밝은': (['#BE185D', '#B91C1C', '#C2410C', '#92400E', '#166534', '#0F766E', '#0E7490', '#6D28D9'], LIGHT)}
+    for name, (cols, t) in NAMES.items():
+        worst = min(ratio(c, t[b]) for c in cols for b in ('chat', 'hover', 'called'))
+        bad += worst < 4.5
+        print(name, '이름 색 최저', f'{worst:.2f}')
     print('부족', bad)

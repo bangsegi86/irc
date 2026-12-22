@@ -501,7 +501,7 @@ async function run() {
   const saved = await js(win, `JSON.parse(localStorage.getItem('sb.prefs'))`);
   assert.deepEqual([saved.fontSize, saved.font, saved.bg], [16, '나눔고딕', 'image'], '설정 저장');
   await js(win, `pReset.click()`);
-  assert.deepEqual(await js(win, `[messages.className, messages.style.backgroundImage, getComputedStyle(document.querySelector('#messages .msg .text')).fontSize]`), ['', '', '14px'], '기본값으로');
+  assert.deepEqual(await js(win, `[messages.className, messages.style.backgroundImage, getComputedStyle(document.querySelector('#messages .msg .text')).fontSize]`), ['', '', '15px'], '기본값으로');
   await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
   await until(() => js(win, `prefs.hidden`), 'Esc 로 설정 닫힘');
 

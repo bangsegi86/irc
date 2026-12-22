@@ -1,6 +1,6 @@
 # 사랑방 (Sarangbang)
 
-개인 PC에서 켜는 IRC형 채팅. 서버는 글자 메시지만 보관하고, 파일·이미지는 서버에 저장하지 않습니다. 두 PC가 직접 주고받고(P2P), 직접 연결이 안 되면 서버를 통과만 시켜 넘깁니다.
+개인 PC에서 켜는 IRC형 채팅. 서버는 글자 메시지를 보관하고, 파일·이미지는 두 PC가 직접 주고받습니다(P2P, 직접 연결이 안 되면 서버를 통과만 시켜 넘김). 작은 파일(기본 10MB 이하)만 서버에 잠깐 보관해서(기본: 보낸 날짜 기준 2일 뒤 0시까지) 보낸 사람이 꺼져 있어도 받을 수 있습니다.
 
 글꼴: [Pretendard](https://github.com/orioncactus/pretendard) (SIL Open Font License 1.1, `assets/fonts/Pretendard-LICENSE.txt`)
 
@@ -45,6 +45,8 @@ cd client && npm install && npx electron test/smoke.js
 ```
 
 P2P 직접 전송 점검은 클라이언트 두 개를 띄웁니다(방법은 `client/test/smoke-p2p.js` 첫머리 참고).
+
+서버를 직접 띄우는 점검(서버를 따로 켤 필요 없음): `SB_NODE=$(which node) npx electron test/smoke-offline.js` · `smoke-admin.js`(비밀번호·관리자) · `smoke-store.js`(파일 보관) · `smoke-read.js`(대화 가독성).
 
 ## 브랜치
 

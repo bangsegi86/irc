@@ -684,6 +684,7 @@ async function openView(view, { around = null } = {}) {
   const same = state.current && keyOf(state.current) === keyOf(view);
   state.current = view;
   if (view.type === 'room') state.lastRoom = view;
+  const unreadCount = same ? 0 : state.unread.get(keyOf(view)) || 0; // '여기부터 새 메시지' 줄을 넣을 자리
   state.unread.delete(keyOf(view));
   state.fileBoxes.clear();
   state.fileMsgs.clear();
@@ -707,7 +708,11 @@ async function openView(view, { around = null } = {}) {
   $('jumpText').textContent = '지난 대화를 보고 있습니다.';
   if (around != null) await loadAround(around); else await loadHistory();
   $('jumpBar').hidden = state.atLatest;
-  if (around == null) scrollToBottom();
+  if (around == null) {
+    const sep = unreadCount ? markNew(unreadCount) : null;
+    if (sep && sep.offsetTop < $('messages').scrollHeight - $('messages').clientHeight) $('messages').scrollTop = sep.offsetTop - 12; // 새 메시지가 화면보다 많으면 첫 새 메시지부터
+    else scrollToBottom();
+  }
   Editor.focus();
 }
 
@@ -777,13 +782,27 @@ function fixDays() {
     const newDay = d.toDateString() !== last;
     if (newDay) {
       last = d.toDateString();
-      m.before(el('div', { className: 'day' }, d.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' })));
+      m.before(el('div', { className: 'day', role: 'separator' }, el('span', {}, d.toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' }))));
     }
     // 같은 사람이 5분 안에 이어 보낸 메시지는 이름·사진을 한 번만 보여 준다(답글은 따로)
-    const cont = !newDay && prev && prev.dataset.uid === m.dataset.uid && !m.dataset.reply && Number(m.dataset.ts) - Number(prev.dataset.ts) < 5 * 60 * 1000;
+    const afterSep = m.previousElementSibling?.classList.contains('newSep');
+    const cont = !newDay && !afterSep && prev && prev.dataset.uid === m.dataset.uid && !m.dataset.reply && Number(m.dataset.ts) - Number(prev.dataset.ts) < 5 * 60 * 1000;
     m.classList.toggle('cont', !!cont);
     prev = m;
   }
+}
+
+// 읽지 않은 메시지 앞에 '여기부터 새 메시지' 줄
+function markNew(count) {
+  const box = $('messages');
+  box.querySelector('.newSep')?.remove();
+  const others = [...box.querySelectorAll('.msg')].filter((m) => Number(m.dataset.uid) !== state.me.id);
+  const first = others[others.length - count];
+  if (!first) return null;
+  const sep = el('div', { className: 'newSep', role: 'separator' }, el('span', {}, `여기부터 새 메시지 ${count}개`));
+  first.before(sep);
+  fixDays();
+  return sep;
 }
 
 function flashMessage(id) {
@@ -825,7 +844,8 @@ function buildMessage(msg) {
   node.dataset.clock = new Date(msg.ts).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }); // 이어 보낸 메시지 옆 짧은 시각
   if (msg.replyTo) node.dataset.reply = '1';
   const body = el('div', { className: 'body' });
-  body.append(el('div', { className: 'head' }, el('span', { className: 'nick' }, msg.from.nick), el('span', { className: 'time', title: fmtTime(msg.ts) }, fmtClock(msg.ts))));
+  // 이름 색: 차례로 가입한 사람끼리 비슷한 색이 되지 않게 3칸씩 건너뛴다
+  body.append(el('div', { className: 'head' }, el('span', { className: `nick n${(msg.from.id * 3) % 8}` }, msg.from.nick), el('span', { className: 'time', title: fmtTime(msg.ts) }, fmtClock(msg.ts))));
   if (msg.replyTo) {
     body.append(el('div', { className: 'quote', title: '원문으로 이동', onclick: () => flashMessage(msg.replyTo.id) }, icon('reply', 14), el('span', { className: 'qt' }, el('b', {}, msg.replyTo.nick), ` ${msg.replyTo.text}`)));
   }
@@ -929,7 +949,7 @@ async function sendPasted() {
 
 // ---------------- 화면 설정: 글자 크기·글꼴·대화창 배경·1:1 창 ----------------
 // 이 PC에 저장(localStorage)되고, 열려 있는 1:1 창에도 바로 적용된다
-const PREF_DEFAULTS = { fontSize: 14, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false };
+const PREF_DEFAULTS = { fontSize: 15, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false };
 const BG_PRESETS = [
   { id: 'default', label: '기본' }, { id: 'paper', label: '종이', color: '#f5efe3' }, { id: 'sky', label: '하늘', color: '#e1f0fb' },
   { id: 'mint', label: '민트', color: '#def3ea' }, { id: 'peach', label: '살구', color: '#fbe7dd' }, { id: 'lavender', label: '보라', color: '#ebe6f8' },
@@ -1424,6 +1444,8 @@ async function failIncoming(transferId, reason) {
   closePeer(tr);
   await window.api.saveAbort(tr.handle);
   const box = state.fileBoxes.get(tr.msg.id);
+  const msg = state.fileMsgs.get(tr.msg.id) || tr.msg;
+  if (box && storedValid(msg.file) && await downloadStored(msg, box, false)) return; // 보낸 사람이 중간에 나갔으면 서버 보관본으로
   if (box) { await renderFile(tr.msg, box, false); setStatus(box, reason || '전송에 실패했습니다.', true); }
 }
 
