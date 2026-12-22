@@ -109,6 +109,37 @@ async function run() {
   await until(() => js(`/클라이언트 새 버전 9\.8\.7 을 배포하기 시작했습니다/.test(logList.innerText) && /새 버전 9\.8\.7 설치 파일을 내려받았습니다/.test(logList.innerText)`), '배포·내려받기 기록');
   old.ws.close();
 
+  // 5-3. 사용자 탭: 재설정 요청 → 임시 비밀번호 → 정지·해제 → 방 삭제
+  const forgot = await client(PORT);
+  await forgot.req('password.forgot', { nick: '민수' });
+  await until(() => js(`!navRequests.hidden && navRequests.textContent === '1'`), '재설정 요청 표시(왼쪽 메뉴)', 6000);
+  await js(`document.querySelector('[data-view="users"]').click()`);
+  await until(() => js(`document.querySelectorAll('#reqList .reqItem').length === 1 && userTable.tBodies[0].rows.length >= 2 && roomTable.tBodies[0].rows.length === 1`), '요청·사용자·방 목록');
+  await shot('server-users.png');
+  const bobEvents = [];
+  b.ws.on('message', (d, bin) => { if (!bin) bobEvents.push(JSON.parse(d.toString())); });
+  await js(`document.querySelector('#reqList .reqItem button.primary').click()`);
+  await until(() => js(`!tempBox.hidden && /^[A-Z2-9]{6}$/.test(tempPw.textContent)`), '임시 비밀번호 표시');
+  const temp = await js(`tempPw.textContent`);
+  await until(() => bobEvents.some((e) => e.t === 'account.kicked' && e.reason === 'reset'), '민수 연결이 이유와 함께 끊김');
+  const bob2 = await client(PORT);
+  assert.equal((await bob2.req('login', { nick: '민수', password: temp })).mustChange, true);
+  await until(() => js(`document.querySelectorAll('#reqList .reqItem').length === 0 && [...userTable.tBodies[0].rows].some((r) => r.cells[0].textContent === '민수' && r.cells[1].textContent.includes('임시 비밀번호'))`), '요청 처리·상태 표시');
+  const row = `[...userTable.tBodies[0].rows].find((r) => r.cells[0].textContent === '민수')`;
+  await js(`[...${row}.querySelectorAll('button')].find((b) => b.textContent === '정지').click()`);
+  assert.equal(await js(`[...${row}.querySelectorAll('button')].some((b) => b.textContent === '정말 정지?')`), true, '한 번 더 눌러야 실행');
+  await js(`[...${row}.querySelectorAll('button')].find((b) => b.textContent === '정말 정지?').click()`);
+  await until(() => js(`${row}.cells[1].textContent.includes('정지')`), '정지 표시');
+  assert.equal((await (await client(PORT)).req('login', { nick: '민수', password: temp })).code, 'suspended');
+  await js(`[...${row}.querySelectorAll('button')].find((b) => b.textContent === '정지 해제').click()`);
+  await js(`[...${row}.querySelectorAll('button')].find((b) => b.textContent === '정말 해제?').click()`);
+  await until(() => js(`!${row}.cells[1].textContent.includes('정지')`), '정지 해제');
+  await js(`roomTable.tBodies[0].rows[0].querySelector('button').click()`);
+  await js(`roomTable.tBodies[0].rows[0].querySelector('button').click()`);
+  await until(() => js(`roomTable.tBodies[0].rows[0].cells[0].textContent === '만들어진 방이 없습니다.'`), '방 삭제');
+  await js(`document.querySelector('[data-view="log"]').click()`);
+  await until(() => js(`/관리자가 민수 님의 비밀번호를 초기화했습니다/.test(logList.innerText) && logList.innerText.includes('관리자가 방 주말 모임(#1) 을 삭제했습니다') && !logList.innerText.includes(${JSON.stringify(temp)})`), '관리 기록(임시 비밀번호는 없음)');
+
   // 6. 설정: 포트를 바꿔 저장하면 서버가 새 포트로 다시 시작되고 파일에 저장된다
   await js(`document.querySelector('[data-view="settings"]').click()`);
   assert.equal(await js(`sPort.value`), String(PORT));

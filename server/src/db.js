@@ -37,6 +37,13 @@ export function openDb(path) {
   `);
   // 0.4: 서식 있는 메시지(굵게·색·코드 블록 등)를 담는 칸 추가
   if (!db.prepare('PRAGMA table_info(messages)').all().some((c) => c.name === 'rich')) db.exec('ALTER TABLE messages ADD COLUMN rich TEXT');
+  // 0.15: 관리자 기능(계정 정지·임시 비밀번호·마지막 접속)과 비밀번호 재설정 요청
+  const userCols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  if (!userCols.includes('suspended')) db.exec('ALTER TABLE users ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0');
+  if (!userCols.includes('must_change')) db.exec('ALTER TABLE users ADD COLUMN must_change INTEGER NOT NULL DEFAULT 0');
+  if (!userCols.includes('last_seen')) db.exec('ALTER TABLE users ADD COLUMN last_seen INTEGER');
+  db.exec(`CREATE TABLE IF NOT EXISTS reset_requests (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, ip TEXT, created INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)`);
   return db;
 }
 
@@ -53,4 +60,9 @@ export function verifyPassword(password, stored) {
 }
 
 export const newToken = () => randomBytes(24).toString('hex');
+// 관리자가 알려 주기 쉬운 임시 비밀번호(헷갈리는 글자 0/O, 1/I/L 제외)
+export function tempPassword(length = 6) {
+  const abc = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  return [...randomBytes(length)].map((b) => abc[b % abc.length]).join('');
+}
 export const dmKey = (a, b) => (a < b ? `${a}:${b}` : `${b}:${a}`);
