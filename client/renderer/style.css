@@ -527,10 +527,37 @@ button.link:hover { color: var(--text); }
 .file .bar { height: 3px; margin: 5px 4px 1px 0; border-radius: 2px; background: color-mix(in srgb, var(--line-strong) 70%, transparent); overflow: hidden; }
 .file .bar i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--accent); transition: width .15s linear; }
 .file:has(.bar) .fmeta small, .file:has(.bar) .storeTag { display: none; }
-/* 사진: 상자 없이 작은 사진 + 아래 한 줄 */
-.file.photo { width: 280px; padding: 0; background: none; border-color: transparent; }
-.file.photo img { align-self: flex-start; max-width: min(280px, 100%); max-height: 180px; border-radius: 8px; border: 1px solid var(--line); cursor: pointer; display: block; }
-.file.photo .fline { padding: 2px 0 0 2px; }
-.file.photo .fline > .ic { display: none; }
-.file.photo .fname { font-size: 12.5px; font-weight: 500; }
-#messages.hasBg .file.photo { padding: 6px; background: var(--raised); border-color: var(--line); }
+/* 사진: 대화창에는 작은 사진만(누르면 미리보기) */
+.file.photo { width: fit-content; padding: 0; background: none; border: 0; }
+.photoBtn { display: block; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--raised); cursor: zoom-in; }
+.photoBtn:hover { border-color: var(--accent-text); background: var(--raised); }
+.photoBtn img { display: block; min-width: 36px; min-height: 36px; max-width: 120px; max-height: 80px; object-fit: cover; }
+.file.photo .storeTag { font-size: 12px; color: var(--dim); }
+.file.photo .storeTag.bad { color: var(--bad); }
+/* 사진 미리보기: 밝은 모드에서도 어두운 바탕(사진이 잘 보이게) */
+#viewer { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; background: #0B1120; color: #E2E8F0; }
+#viewer[hidden] { display: none; }
+#viewerBar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: #0F172A; border-bottom: 1px solid #334155; }
+#viewerInfo { flex: 1; min-width: 0; line-height: 1.4; }
+#viewerInfo b, #viewerInfo small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#viewerInfo small { color: #A9B6C8; font-size: 12px; }
+#viewer button { flex: none; color: #E2E8F0; border-color: #475569; background: #1E293B; height: 34px; padding: 0 12px; }
+#viewer button:hover { background: #334155; }
+#viewer button:focus-visible { outline-color: #93C5FD; }
+#viewer button.primary { background: #2563EB; border-color: #2563EB; color: #fff; }
+#viewer button.primary:hover { background: #1D4ED8; }
+#viewer .vZoom { display: flex; }
+#viewer .vZoom button { border-radius: 0; min-width: 36px; }
+#viewer .vZoom button:first-child { border-radius: 8px 0 0 8px; }
+#viewer .vZoom button:last-child { border-radius: 0 8px 8px 0; }
+#viewer #vPct { min-width: 62px; border-left: 0; border-right: 0; font-variant-numeric: tabular-nums; }
+#viewerStage { flex: 1; position: relative; overflow: hidden; touch-action: none; user-select: none; }
+#viewerStage.canDrag { cursor: grab; }
+#viewerStage.canDrag:active { cursor: grabbing; }
+#viewerImg { position: absolute; left: 50%; top: 50%; max-width: none; transform-origin: center; }
+#viewer .vNav { position: absolute; top: 50%; width: 42px; height: 42px; padding: 0 0 4px; border-radius: 50%; font-size: 24px; line-height: 1; }
+#viewer .vNav[hidden] { display: none; }
+#vPrev { left: 14px; } #vNext { right: 14px; }
+#viewerNote { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); margin: 0; max-width: 90%; padding: 8px 16px; border-radius: 999px; background: #1E293B; border: 1px solid #475569; font-size: 13px; }
+#viewerNote.bad { color: #FCA5A5; }
+@media (max-width: 620px) { #vFolder { display: none; } }

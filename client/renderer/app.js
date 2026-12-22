@@ -430,6 +430,7 @@ function changePassword({ forced = false } = {}) {
 function logout() {
   state.loggedIn = false;
   closeModal();
+  closeViewer();
   $('modalCancel').hidden = false;
   stopRetrying();
   $('banner').hidden = true;
@@ -686,6 +687,7 @@ async function openView(view, { around = null } = {}) {
   const same = state.current && keyOf(state.current) === keyOf(view);
   state.current = view;
   if (view.type === 'room') state.lastRoom = view;
+  if (!same) closeViewer();
   const unreadCount = same ? 0 : state.unread.get(keyOf(view)) || 0; // '여기부터 새 메시지' 줄을 넣을 자리
   state.unread.delete(keyOf(view));
   state.fileBoxes.clear();
@@ -1160,7 +1162,7 @@ async function renderFile(msg, box, allowAuto) {
   const local = await window.api.localFile(f.fileId);
   const status = el('div', { className: 'status' });
   const tag = storeTag(msg);
-  // 한 줄 카드: [아이콘] 이름 / 크기·보관 기한 [버튼]. 사진은 위에 작게 보여 주고 같은 줄을 아래에 붙인다
+  // 한 줄 카드: [아이콘] 이름 / 크기·보관 기한 [버튼]
   const open = () => window.api.openFile(f.fileId);
   const line = (...buttons) => el('div', { className: 'fline' }, icon(isImage ? 'image' : 'file', 20),
     el('div', { className: 'finfo' },
@@ -1168,13 +1170,21 @@ async function renderFile(msg, box, allowAuto) {
       el('div', { className: 'fmeta' }, el('small', {}, fmtSize(f.size)), tag, status)),
     buttons.length ? el('div', { className: 'row' }, ...buttons) : null);
   const iconButton = (name, label, title, onclick) => el('button', { className: 'fIcon', ariaLabel: label, title, onclick }, icon(name, 17));
-  box.classList.toggle('photo', !!(local && isImage));
+  const photo = !!(local && isImage && !msg.noPreview);
+  box.classList.toggle('photo', photo);
+  box.photo = photo ? { msg, url: local.url } : null;
+  // 사진: 대화창에는 작은 사진만. 이름·저장 등은 눌러서 뜨는 미리보기에 있다
+  if (photo) {
+    const thumb = el('button', { type: 'button', className: 'photoBtn', ariaLabel: `사진 크게 보기: ${f.name}`, title: `${f.name} · ${fmtSize(f.size)}`, onclick: () => openViewer(box) },
+      el('img', { src: local.url, alt: f.name, onload: keepBottom, onerror: () => { msg.noPreview = true; renderFile(msg, box, false); } })); // 못 여는 형식은 일반 파일 카드로
+    box.replaceChildren(thumb, ...(tag && !storedValid(f) ? [tag] : []));
+    return;
+  }
 
   if (local) {
     const again = storedValid(f) ? '다시 받기: 서버에서 한 번 더 받습니다(새 이름으로 저장)' : '다시 받기: 보낸 사람 PC에서 한 번 더 받습니다(새 이름으로 저장)';
     box.replaceChildren(
-      ...(isImage ? [el('img', { src: local.url, alt: f.name, title: '눌러서 크게 보기', tabIndex: 0, role: 'button', onclick: open, onload: keepBottom })] : []),
-      line(...(isImage ? [] : [el('button', { onclick: open }, '열기')]), // 사진은 사진을 누르면 열린다
+      line(el('button', { onclick: open }, '열기'),
         iconButton('folder', '폴더 보기', '폴더 보기', () => window.api.showFile(f.fileId)),
         ...(mine ? [] : [iconButton('again', '다시 받기', again, () => download(msg, box))])));
     return;
@@ -1193,6 +1203,109 @@ async function renderFile(msg, box, allowAuto) {
   }
   box.replaceChildren(line(el('button', { className: ready ? 'get' : '', onclick: () => download(msg, box) }, '받기')));
   if (allowAuto && isImage && f.size <= AUTO_IMAGE_MAX && !mine && (storedValid(f) || senderOnline)) download(msg, box, true);
+}
+
+// ---------------- 사진 미리보기(확대·축소·이동·다운로드) ----------------
+const view = { list: [], at: 0, scale: 1, x: 0, y: 0, back: null };
+const VIEW_MAX = 8;
+function openViewer(box) {
+  view.list = [...document.querySelectorAll('#messages .file.photo')].map((b) => b.photo).filter(Boolean);
+  view.at = Math.max(0, view.list.findIndex((p) => p === box.photo));
+  view.back = document.activeElement;
+  $('viewer').hidden = false;
+  $('app').inert = true;
+  showPhoto();
+  $('vClose').focus({ focusVisible: false });
+}
+function closeViewer() {
+  if ($('viewer').hidden) return;
+  $('viewer').hidden = true;
+  $('app').inert = false;
+  $('viewerImg').removeAttribute('src');
+  if (view.back?.isConnected) view.back.focus({ preventScroll: true, focusVisible: false });
+  view.list = [];
+}
+function showPhoto() {
+  const { msg, url } = view.list[view.at];
+  const f = msg.file, img = $('viewerImg');
+  $('viewerName').textContent = $('viewerName').title = f.name;
+  $('viewerMeta').textContent = [msg.from.nick, fmtTime(msg.ts), fmtSize(f.size)].join(' · ');
+  $('viewerNote').hidden = true;
+  $('vPrev').hidden = view.at === 0;
+  $('vNext').hidden = view.at === view.list.length - 1;
+  img.alt = f.name;
+  img.style.visibility = 'hidden';
+  img.onload = () => { img.style.visibility = ''; fitPhoto(); };
+  img.src = url;
+}
+function stepPhoto(d) { if (view.list[view.at + d]) { view.at += d; showPhoto(); } }
+function fitScale() {
+  const img = $('viewerImg'), st = $('viewerStage');
+  return Math.min(1, (st.clientWidth - 32) / img.naturalWidth, (st.clientHeight - 32) / img.naturalHeight);
+}
+function fitPhoto() { setZoom(fitScale(), 0, 0); view.x = view.y = 0; drawPhoto(); }
+function drawPhoto() {
+  const img = $('viewerImg'), st = $('viewerStage');
+  // 사진이 화면 밖으로 사라지지 않게: 화면보다 큰 만큼만 옮길 수 있다
+  const mx = Math.max(0, (img.naturalWidth * view.scale - st.clientWidth) / 2 + 16), my = Math.max(0, (img.naturalHeight * view.scale - st.clientHeight) / 2 + 16);
+  const canX = img.naturalWidth * view.scale > st.clientWidth, canY = img.naturalHeight * view.scale > st.clientHeight;
+  view.x = canX ? Math.min(mx, Math.max(-mx, view.x)) : 0;
+  view.y = canY ? Math.min(my, Math.max(-my, view.y)) : 0;
+  img.style.transform = `translate(-50%, -50%) translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
+  st.classList.toggle('canDrag', canX || canY);
+  $('vPct').textContent = `${Math.round(view.scale * 100)}%`;
+}
+// cx, cy: 가운데를 기준으로 한 자리. 그 자리(마우스)가 움직이지 않게 확대한다
+function setZoom(scale, cx = 0, cy = 0) {
+  if (!$('viewerImg').naturalWidth) return;
+  const next = Math.min(VIEW_MAX, Math.max(Math.min(fitScale(), 0.1), scale)), k = next / view.scale;
+  view.x = cx - (cx - view.x) * k;
+  view.y = cy - (cy - view.y) * k;
+  view.scale = next;
+  drawPhoto();
+}
+function toggleActual(cx = 0, cy = 0) {
+  const fit = fitScale();
+  if (Math.abs(view.scale - fit) > 0.001) fitPhoto(); else setZoom(fit < 1 ? 1 : 2, cx, cy);
+}
+async function savePhoto() {
+  const { msg } = view.list[view.at];
+  const r = await window.api.saveCopy(msg.file.fileId, msg.file.name);
+  if (!r) return; // 취소
+  $('viewerNote').hidden = false;
+  $('viewerNote').classList.toggle('bad', !r.ok);
+  $('viewerNote').textContent = r.ok ? `저장했습니다: ${r.name}` : r.message;
+}
+function initViewer() {
+  const st = $('viewerStage');
+  const fromCenter = (e) => { const r = st.getBoundingClientRect(); return [e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2]; };
+  $('vIn').onclick = () => setZoom(view.scale * 1.25);
+  $('vOut').onclick = () => setZoom(view.scale / 1.25);
+  $('vPct').onclick = () => toggleActual();
+  $('vClose').onclick = closeViewer;
+  $('vPrev').onclick = () => stepPhoto(-1);
+  $('vNext').onclick = () => stepPhoto(1);
+  $('vSave').onclick = savePhoto;
+  $('vFolder').onclick = () => window.api.showFile(view.list[view.at].msg.file.fileId);
+  st.addEventListener('wheel', (e) => { e.preventDefault(); setZoom(view.scale * Math.exp(-Math.max(-150, Math.min(150, e.deltaY)) * 0.0018), ...fromCenter(e)); }, { passive: false });
+  $('viewerImg').ondblclick = (e) => toggleActual(...fromCenter(e));
+  let drag = null;
+  st.onpointerdown = (e) => { if (e.button === 0) { drag = { x: e.clientX - view.x, y: e.clientY - view.y, sx: e.clientX, sy: e.clientY, out: e.target === st, moved: false }; st.setPointerCapture(e.pointerId); } };
+  st.onpointermove = (e) => {
+    if (!drag) return;
+    if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 4) drag.moved = true;
+    if (drag.moved) { view.x = e.clientX - drag.x; view.y = e.clientY - drag.y; drawPhoto(); }
+  };
+  st.onpointerup = () => { const d = drag; drag = null; if (d?.out && !d.moved) closeViewer(); }; // 사진 바깥을 누르면 닫기
+  st.onpointercancel = () => { drag = null; };
+  window.addEventListener('resize', () => { if (!$('viewer').hidden) fitPhoto(); });
+  // 미리보기가 떠 있는 동안에는 여기서만 키를 처리한다
+  document.addEventListener('keydown', (e) => {
+    if ($('viewer').hidden) return;
+    const run = { Escape: closeViewer, ArrowLeft: () => stepPhoto(-1), ArrowRight: () => stepPhoto(1), '+': () => setZoom(view.scale * 1.25), '=': () => setZoom(view.scale * 1.25), '-': () => setZoom(view.scale / 1.25), 0: () => toggleActual() }[e.key];
+    e.stopPropagation();
+    if (run) { e.preventDefault(); run(); }
+  }, true);
 }
 
 // ---------------- 파일: 서버에 잠깐 보관(작은 파일) ----------------
@@ -1597,6 +1710,7 @@ function wire() {
   $('btnPrefs').onclick = openPrefs;
   $('btnHelp').onclick = () => openHelp();
   $('btnLoginHelp').onclick = () => openHelp('h-offline');
+  initViewer();
   $('btnForgot').onclick = forgotPassword;
   window.api.onUploadProgress(({ msgId, sent, total }) => {
     const up = state.uploads.get(msgId);

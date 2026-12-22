@@ -437,6 +437,18 @@ function setup() {
   ipcMain.handle('pasted:openFolder', () => shell.openPath(pastedDir()));
   ipcMain.handle('pasted:dir', () => pastedDir());
   ipcMain.handle('file:open', (_e, fileId) => fileMap[fileId] && shell.openPath(fileMap[fileId]));
+  // 사진 미리보기의 '다운로드': 저장할 곳을 골라 복사한다. 취소하면 null
+  ipcMain.handle('file:saveCopy', async (e, fileId, name) => {
+    const src = fileMap[fileId];
+    if (!src || !fs.existsSync(src)) return { ok: false, message: '이 PC에 사진 파일이 없습니다. 대화창에서 다시 받아 주세요.' };
+    const safe = path.basename(String(name)).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || '사진';
+    const r = await dialog.showSaveDialog(BrowserWindow.fromWebContents(e.sender), { title: '사진 저장', defaultPath: path.join(app.getPath('downloads'), safe) });
+    if (r.canceled || !r.filePath) return null;
+    try {
+      if (path.resolve(r.filePath) !== path.resolve(src)) await fsp.copyFile(src, r.filePath);
+      return { ok: true, name: path.basename(r.filePath) };
+    } catch (err) { return { ok: false, message: `저장하지 못했습니다: ${err.message}` }; }
+  });
   ipcMain.handle('file:show', (_e, fileId) => fileMap[fileId] && shell.showItemInFolder(fileMap[fileId]));
 }
 
