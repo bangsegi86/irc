@@ -11,6 +11,7 @@
     <div class="brand"><span class="logo" aria-hidden="true"></span><strong>사랑방 서버</strong></div>
     <button class="tab on" data-view="home">현황</button>
     <button class="tab" data-view="log">기록 <span id="navProblems" class="badge" hidden></span></button>
+    <button class="tab" data-view="users">사용자 <span id="navRequests" class="badge" hidden title="비밀번호 재설정 요청"></span></button>
     <button class="tab" data-view="update">업데이트 <span id="navOutdated" class="badge" hidden></span></button>
     <button class="tab" data-view="settings">설정</button>
     <div class="grow"></div>
@@ -64,6 +65,24 @@
       <div class="logHead" aria-hidden="true"><span>시각</span><span>종류</span><span>누가</span><span>IP 주소</span><span>무슨 일</span></div>
       <div id="logList" class="logList" role="log" aria-label="서버 기록"></div>
       <p id="logCount" class="hint"></p>
+    </section>
+
+    <!-- 사용자·방 관리 -->
+    <section id="view-users" class="view" hidden>
+      <p id="usersOff" class="errorBox" hidden>서버가 꺼져 있습니다. 서버를 시작하면 사용자와 방을 관리할 수 있습니다.</p>
+      <div id="tempBox" class="card tempBox" hidden role="status">
+        <div><small>임시 비밀번호</small><div class="tempPw"><b id="tempPw"></b><button type="button" id="btnTempCopy">복사</button></div>
+        <p id="tempNote" class="hint"></p></div>
+        <button type="button" id="btnTempClose" class="ghost">닫기</button>
+      </div>
+      <h2>비밀번호 재설정 요청</h2>
+      <div id="reqList" class="reqList"></div>
+      <h2>사용자 <small id="userCount"></small>
+        <span class="grow"></span><label class="sr" for="userSearch">사용자 찾기</label><input id="userSearch" type="search" placeholder="닉네임으로 찾기" class="miniSearch"></h2>
+      <div class="tableWrap"><table id="userTable"><thead><tr><th>닉네임</th><th>상태</th><th>마지막 접속</th><th>가입</th><th>방</th><th class="right">관리</th></tr></thead><tbody></tbody></table></div>
+      <h2>채팅방 <small id="roomCount"></small></h2>
+      <div class="tableWrap"><table id="roomTable"><thead><tr><th>방 이름</th><th>종류</th><th>방장</th><th>구성원</th><th>메시지</th><th>마지막 대화</th><th class="right">관리</th></tr></thead><tbody></tbody></table></div>
+      <p class="hint">비밀번호 초기화를 누르면 임시 비밀번호가 만들어집니다. 그 사람에게 알려 주면, 임시 비밀번호로 로그인한 뒤 새 비밀번호를 정하게 됩니다. 임시 비밀번호는 기록에 남지 않으니 이 화면에서 복사해 두세요.</p>
     </section>
 
     <!-- 업데이트 -->

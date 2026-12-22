@@ -393,3 +393,82 @@ test('서버를 끌 때 접속자에게 이유를 알린다', async () => {
   await srv.close({ reason: 'restart' });
   assert.equal((await got).reason, 'restart');
 });
+
+test('비밀번호 변경·재설정 요청·관리자 초기화(임시 비밀번호): 임시로 들어오면 바꿔야 하고, 기록에 비밀번호가 남지 않는다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sb-admin-'));
+  const events = [];
+  const srv = startServer({ port: 0, host: '127.0.0.1', log: { enabled: true, dir, echo: false }, onAdmin: (e) => events.push(e) });
+  await srv.ready;
+  const open = async () => { const ws = new WebSocket(`ws://127.0.0.1:${srv.port}`); await new Promise((r) => ws.once('open', r)); let id = 1; const wait = new Map(); const ev = [];
+    ws.on('message', (d, bin) => { if (bin) return; const m = JSON.parse(d.toString()); if (wait.has(m.id)) wait.get(m.id)(m); else ev.push(m); });
+    return { ws, ev, req: (t, body = {}) => new Promise((res) => { const n = id++; wait.set(n, res); ws.send(JSON.stringify({ t, id: n, ...body })); }) }; };
+
+  const a = await open();
+  const reg = await a.req('register', { nick: '잊는사람', password: 'oldpass' });
+  assert.equal(reg.mustChange, false);
+  assert.equal((await a.req('password.change', { current: 'wrong', password: 'newpass' })).code, 'bad_password_current');
+  assert.equal((await a.req('password.change', { current: 'oldpass', password: 'oldpass' })).code, 'same_password');
+  assert.equal((await a.req('password.change', { current: 'oldpass', password: 'mypass1' })).t, 'ok');
+
+  // 로그인 없이 재설정 요청(없는 닉네임이어도 같은 대답)
+  const b = await open();
+  assert.equal((await b.req('password.forgot', { nick: '잊는사람' })).t, 'ok');
+  assert.equal((await b.req('password.forgot', { nick: '잊는사람' })).t, 'ok', '두 번 요청해도 한 건');
+  assert.equal((await b.req('password.forgot', { nick: '없는사람' })).t, 'ok');
+  assert.deepEqual(srv.admin.requests().map((r) => r.nick), ['잊는사람']);
+  assert.deepEqual(events, [{ kind: 'reset-request', nick: '잊는사람' }]);
+  assert.equal(srv.status().resetRequests, 1);
+
+  // 관리자가 초기화 → 접속 중이던 사람은 이유와 함께 끊기고, 자동 로그인도 막힌다
+  const { temp } = srv.admin.resetPassword(reg.user.id);
+  assert.match(temp, /^[A-HJ-NP-Z2-9]{6}$/);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.deepEqual(a.ev.find((e) => e.t === 'account.kicked'), { t: 'account.kicked', reason: 'reset' });
+  assert.equal(a.ws.readyState, WebSocket.CLOSED);
+  assert.equal(srv.admin.requests().length, 0, '요청이 처리됨');
+  const c = await open();
+  assert.equal((await c.req('login', { token: reg.token })).code, 'bad_token');
+  assert.equal((await c.req('login', { nick: '잊는사람', password: 'mypass1' })).code, 'bad_login');
+  const tempLogin = await c.req('login', { nick: '잊는사람', password: temp });
+  assert.equal(tempLogin.mustChange, true);
+  assert.equal((await c.req('password.change', { password: 'brandnew' })).wasTemporary, true, '임시 비밀번호일 때는 지금 비밀번호를 묻지 않음');
+  const d = await open();
+  assert.equal((await d.req('login', { nick: '잊는사람', password: 'brandnew' })).mustChange, false);
+
+  // 정지 → 접속 중이면 끊기고 로그인 불가, 해제하면 다시 가능
+  srv.admin.setSuspended(reg.user.id, true);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(d.ev.find((e) => e.t === 'account.kicked').reason, 'suspended');
+  const e = await open();
+  assert.equal((await e.req('login', { nick: '잊는사람', password: 'brandnew' })).code, 'suspended');
+  assert.equal(srv.admin.users().find((u) => u.nick === '잊는사람').suspended, true);
+  srv.admin.setSuspended(reg.user.id, false);
+  const relog = await e.req('login', { nick: '잊는사람', password: 'brandnew' });
+  assert.equal(relog.t, 'ok');
+
+  // 강제 로그아웃: 끊기고 자동 로그인 정보가 무효
+  srv.admin.logout(reg.user.id);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(e.ev.find((x) => x.t === 'account.kicked').reason, 'logout');
+  const f = await open();
+  assert.equal((await f.req('login', { token: relog.token })).code, 'bad_token');
+
+  // 방 삭제: 구성원에게 알리고 대화도 지운다
+  const g = await open();
+  const owner = await g.req('register', { nick: '방주인', password: 'pass1234' });
+  const { room } = await g.req('room.create', { name: '지울방', isPublic: true });
+  await g.req('msg.send', { roomId: room.id, text: '곧 사라질 글' });
+  assert.equal(srv.admin.rooms().find((r) => r.name === '지울방').messages, 1);
+  srv.admin.deleteRoom(room.id);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(g.ev.find((x) => x.t === 'room.left'), { t: 'room.left', roomId: room.id, reason: 'deleted' });
+  assert.equal(srv.admin.rooms().length, 0);
+  assert.equal((await g.req('history', { roomId: room.id })).code, 'not_member');
+  assert.ok(srv.admin.users().find((u) => u.nick === '방주인').lastSeen >= owner.user.id);
+
+  for (const x of [a, b, c, d, e, f, g]) x.ws.close();
+  await srv.close();
+  const logText = readFileSync(join(dir, readdirSync(dir)[0]), 'utf8');
+  for (const k of ['[비밀번호 변경]', '[비밀번호 재설정 요청]', '[관리자: 비밀번호 초기화]', '[관리자: 계정 정지]', '[관리자: 정지 해제]', '[관리자: 강제 로그아웃]', '[관리자: 방 삭제]']) assert.ok(logText.includes(k), k);
+  for (const secret of [temp, 'oldpass', 'mypass1', 'brandnew']) assert.ok(!logText.includes(secret), `기록에 비밀번호가 남으면 안 됨: ${secret}`);
+});

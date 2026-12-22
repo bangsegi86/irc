@@ -115,6 +115,7 @@ async function startSrv() {
     s = startServer({
       port: settings.port, dbPath: path.join(dataDir(), 'sarangbang.db'), serverPassword: settings.serverPassword, retentionDays: settings.retentionDays,
       log: { enabled: settings.log, dir: logsDir(), days: settings.logDays, echo: false, sink: onLog },
+      onAdmin: (e) => { push('admin', e); if (e.kind === 'reset-request' && win && !win.isFocused()) win.flashFrame(true); },
       updatesDir: updatesDir(),
     });
     await s.ready;
@@ -212,6 +213,16 @@ async function setup() {
     return { path: file, name: path.basename(file), size: fs.statSync(file).size, version: guessVersion(path.basename(file)) };
   });
   ipcMain.handle('update:register', async (_e, input) => { const u = await registerUpdate(input || {}); pushState(); return u; });
+  // 사용자·방 관리: 서버가 켜져 있을 때만
+  const admin = (fn) => (_e, ...args) => { if (!server) throw new Error('서버가 꺼져 있습니다.'); return fn(server.admin, ...args); };
+  ipcMain.handle('admin:users', admin((a) => a.users()));
+  ipcMain.handle('admin:requests', admin((a) => a.requests()));
+  ipcMain.handle('admin:rooms', admin((a) => a.rooms()));
+  ipcMain.handle('admin:resetPassword', admin((a, id) => a.resetPassword(Number(id))));
+  ipcMain.handle('admin:suspend', admin((a, id, on) => a.setSuspended(Number(id), !!on)));
+  ipcMain.handle('admin:logout', admin((a, id) => a.logout(Number(id))));
+  ipcMain.handle('admin:dismiss', admin((a, id) => a.dismissRequest(Number(id))));
+  ipcMain.handle('admin:deleteRoom', admin((a, id) => a.deleteRoom(Number(id))));
   ipcMain.handle('update:clear', () => { clearUpdate(); pushState(); return null; });
   ipcMain.handle('log:recent', () => recent);
   ipcMain.handle('log:dates', () => logDates());

@@ -125,6 +125,24 @@ label.check { display: flex; align-items: center; gap: 6px; color: var(--dim); f
 /* 프로그램 표지: 아이콘 그림을 쓴다 */
 .logo { background: url(../assets/icon.png) center / cover no-repeat; border-radius: 0; }
 
+/* 사용자·방 관리 */
+.reqList { display: flex; flex-direction: column; gap: 8px; }
+.reqItem { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border: 1px solid var(--accent); background: var(--accent-soft); border-radius: 12px; }
+.reqItem .grow { flex: 1; }
+.tempBox { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 8px; border-color: var(--accent); }
+.tempPw { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
+.tempPw b { font: 700 28px Consolas, "D2Coding", Menlo, monospace; letter-spacing: .14em; }
+td.right, th.right { text-align: right; }
+td .acts { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+td .acts button { padding: 4px 10px; font-size: 12px; }
+td .acts button.danger { color: var(--bad); border-color: var(--bad); }
+.stTag { display: inline-block; font-size: 12px; font-weight: 700; padding: 1px 8px; border-radius: 9px; border: 1px solid var(--line-strong); margin-right: 4px; }
+.stTag.on { border-color: var(--on); }
+.stTag.bad { color: var(--bad); border-color: var(--bad); }
+.stTag.warn { color: var(--accent-text); border-color: var(--accent-text); }
+.miniSearch { width: 200px; font-size: 13px; padding: 6px 10px; font-weight: normal; }
+h2 .grow { flex: 1; }
+
 /* 0.14 디자인 다듬기: 클라이언트와 같은 글꼴·색·포커스·움직임 규칙 */
 @font-face { font-family: "Pretendard Variable"; src: url(../assets/fonts/PretendardVariable.woff2) format("woff2-variations"); font-weight: 45 920; font-display: swap; }
 body { -webkit-font-smoothing: antialiased; letter-spacing: -0.003em; }

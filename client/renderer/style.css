@@ -462,3 +462,8 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 #banner .connText { flex: 1 1 300px; }
 #banner .connActions { flex: 0 1 auto; max-width: 100%; justify-content: flex-start; }
 #banner .connActions .connRetry { text-align: left; }
+
+/* 0.15 비밀번호 찾기·변경 */
+button.link { display: block; margin: 0 0 0 auto; border: 0; background: none; color: var(--accent-text); padding: 2px 0; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+button.link:hover { color: var(--text); }
+#modalBody .hint { color: var(--dim); font-size: 13px; line-height: 1.6; margin: 4px 0 0; }

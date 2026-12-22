@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { WebSocketServer } from 'ws';
-import { openDb, hashPassword, verifyPassword, newToken, dmKey } from './db.js';
+import { openDb, hashPassword, verifyPassword, newToken, tempPassword, dmKey } from './db.js';
 import { createLogger } from './logger.js';
 
 const MAX_TEXT = 20000;
@@ -44,7 +44,7 @@ class ChatError extends Error {
 }
 const fail = (code, message) => { throw new ChatError(code, message); };
 
-export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:', serverPassword = '', retentionDays = 0, log = {}, updatesDir = null } = {}) {
+export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:', serverPassword = '', retentionDays = 0, log = {}, updatesDir = null, onAdmin = null } = {}) {
   const db = openDb(dbPath);
   const logger = createLogger(log);
   // 채팅(WebSocket)과 클라이언트 업데이트 파일 내려받기(HTTP)를 같은 포트에서 받는다
@@ -60,7 +60,7 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
 
   // ---------- 조회 도우미 ----------
   const userById = (id) => q('SELECT id, nick FROM users WHERE id = ?').get(id);
-  const userByNick = (nick) => q('SELECT id, nick, pass FROM users WHERE nick = ?').get(String(nick || ''));
+  const userByNick = (nick) => q('SELECT id, nick, pass, suspended, must_change FROM users WHERE nick = ?').get(String(nick || ''));
   const isMember = (roomId, userId) => !!q('SELECT 1 FROM members WHERE room_id = ? AND user_id = ?').get(roomId, userId);
   const memberIds = (roomId) => q('SELECT user_id FROM members WHERE room_id = ?').all(roomId).map((r) => r.user_id);
 
@@ -116,8 +116,10 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
   const sendAll = (obj) => { for (const set of online.values()) for (const c of set) send(c, obj); };
   const pushRoom = (roomId) => { const room = roomView(roomId); if (room) sendUsers(room.members.map((m) => m.id), { t: 'room.update', room }); };
 
-  function attach(conn, user) {
+  function attach(conn, user, token) {
     conn.user = { id: user.id, nick: user.nick };
+    conn.token = token;
+    q('UPDATE users SET last_seen = ? WHERE id = ?').run(now(), user.id);
     const wasOffline = !online.has(user.id);
     if (wasOffline) online.set(user.id, new Set());
     online.get(user.id).add(conn);
@@ -126,8 +128,27 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
 
   function sessionPayload(user, token) {
     const rooms = q('SELECT room_id FROM members WHERE user_id = ?').all(user.id).map((r) => roomView(r.room_id));
-    return { user: { id: user.id, nick: user.nick }, token, rooms, invites: invitesFor(user.id), notices: noticesFor(user.id), clientUpdate: updateInfo() };
+    const mustChange = !!q('SELECT must_change FROM users WHERE id = ?').get(user.id)?.must_change;
+    return { user: { id: user.id, nick: user.nick }, token, rooms, invites: invitesFor(user.id), notices: noticesFor(user.id), clientUpdate: updateInfo(), mustChange };
   }
+
+  function removeRoom(roomId) {
+    beforeRoomRemoved?.(roomId);
+    q('DELETE FROM messages WHERE room_id = ?').run(roomId);
+    q('DELETE FROM notices WHERE room_id = ?').run(roomId);
+    q('DELETE FROM invites WHERE room_id = ?').run(roomId);
+    q('DELETE FROM members WHERE room_id = ?').run(roomId);
+    q('DELETE FROM rooms WHERE id = ?').run(roomId);
+  }
+  let beforeRoomRemoved = null; // 서버에 보관한 파일 정리 등(아래에서 설정)
+
+  function kickUser(userId, reason) {
+    for (const c of [...(online.get(userId) || [])]) {
+      send(c, { t: 'account.kicked', reason });
+      setTimeout(() => c.ws.close(4001, reason), 100);
+    }
+  }
+  const SUSPENDED = '관리자가 이 계정을 정지했습니다. 서버 관리자에게 문의해 주세요.';
 
   function endTransfer(id, notify, reason) {
     const tr = transfers.get(id);
@@ -178,7 +199,7 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
       const user = { id: Number(info.lastInsertRowid), nick };
       const token = newToken();
       q('INSERT INTO sessions (token, user_id, created) VALUES (?, ?, ?)').run(token, user.id, now());
-      attach(conn, user);
+      attach(conn, user, token);
       return sessionPayload(user, token);
     },
 
@@ -189,14 +210,16 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
         const s = q('SELECT user_id FROM sessions WHERE token = ?').get(String(token));
         if (!s) fail('bad_token', '로그인이 만료되었습니다. 다시 로그인해 주세요.');
         user = userById(s.user_id);
+        if (q('SELECT suspended FROM users WHERE id = ?').get(user.id).suspended) fail('suspended', SUSPENDED);
       } else {
         const u = userByNick(m.nick);
         if (!u || !verifyPassword(String(m.password || ''), u.pass)) fail('bad_login', '닉네임 또는 비밀번호가 틀렸습니다.');
+        if (u.suspended) fail('suspended', SUSPENDED);
         user = u;
         token = newToken();
         q('INSERT INTO sessions (token, user_id, created) VALUES (?, ?, ?)').run(token, user.id, now());
       }
-      attach(conn, user);
+      attach(conn, user, token);
       return sessionPayload(user, token);
     },
 
@@ -212,6 +235,28 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
       for (const c of online.get(conn.user.id) || []) c.user.nick = nick;
       sendAll({ t: 'user.update', user: { id: conn.user.id, nick } });
       return { user: { id: conn.user.id, nick }, before };
+    },
+
+    // 비밀번호 변경. 임시 비밀번호로 들어온 경우(관리자가 초기화)에는 지금 비밀번호를 묻지 않는다
+    'password.change'(conn, m) {
+      const u = q('SELECT pass, must_change FROM users WHERE id = ?').get(conn.user.id);
+      if (!u.must_change && !verifyPassword(String(m.current || ''), u.pass)) fail('bad_password_current', '지금 비밀번호가 틀렸습니다.');
+      const next = String(m.password || '');
+      if (next.length < 4) fail('bad_password', '비밀번호는 4자 이상이어야 합니다.');
+      if (verifyPassword(next, u.pass)) fail('same_password', '지금과 다른 비밀번호를 정해 주세요.');
+      q('UPDATE users SET pass = ?, must_change = 0 WHERE id = ?').run(hashPassword(next), conn.user.id);
+      q('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(conn.user.id, conn.token || ''); // 다른 PC의 자동 로그인은 끊는다
+      return { wasTemporary: !!u.must_change };
+    },
+
+    // 비밀번호를 잊었을 때: 서버 관리자에게 재설정 요청을 남긴다(로그인 없이). 있는 닉네임인지는 알려 주지 않는다
+    'password.forgot'(conn, m) {
+      const u = userByNick(m.nick);
+      if (u && !q('SELECT 1 FROM reset_requests WHERE user_id = ? AND done = 0').get(u.id)) {
+        q('INSERT INTO reset_requests (user_id, ip, created) VALUES (?, ?, ?)').run(u.id, conn.ip, now());
+        onAdmin?.({ kind: 'reset-request', nick: u.nick });
+      }
+      return {};
     },
 
     'users.list'() {
@@ -251,11 +296,8 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
       if (!isMember(m.roomId, conn.user.id)) fail('not_member', '이 방의 구성원이 아닙니다.');
       q('DELETE FROM members WHERE room_id = ? AND user_id = ?').run(m.roomId, conn.user.id);
       sendUser(conn.user.id, { t: 'room.left', roomId: m.roomId });
-      if (memberIds(m.roomId).length === 0) {
-        q('DELETE FROM messages WHERE room_id = ?').run(m.roomId);
-        q('DELETE FROM notices WHERE room_id = ?').run(m.roomId);
-        q('DELETE FROM rooms WHERE id = ?').run(m.roomId); // 아무도 없으면 방 정리
-      } else pushRoom(m.roomId);
+      if (memberIds(m.roomId).length === 0) removeRoom(m.roomId); // 아무도 없으면 방 정리
+      else pushRoom(m.roomId);
       return {};
     },
 
@@ -480,6 +522,8 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
     register: (c) => ['가입', { ...who(c), 버전: c.clientVersion }],
     login: (c, m) => ['로그인 성공', { ...who(c), 방식: m.token ? '자동 로그인' : '비밀번호', 버전: c.clientVersion }],
     'msg.search': (c, m, r) => ['대화 검색', { ...who(c), 범위: m.roomId != null ? roomLabel(m.roomId) : m.peerId != null ? '1:1' : '모든 대화', 결과: r.results.length }],
+    'password.change': (c, m, r) => ['비밀번호 변경', { ...who(c), 방식: r.wasTemporary ? '임시 비밀번호에서' : '직접' }],
+    'password.forgot': (c, m) => ['비밀번호 재설정 요청', { ip: c.ip, 닉네임: typeof m.nick === 'string' ? m.nick.slice(0, 20) : undefined }],
     'user.rename': (c, m, r) => ['닉네임 변경', { ...who(c), 이전: r.before }],
     'room.create': (c, m, r) => ['방 생성', { ...who(c), 방: roomLabel(r.room.id), 공개: r.room.isPublic ? '예' : '아니오' }],
     'room.join': (c, m) => ['방 입장', { ...who(c), 방: roomLabel(m.roomId) }],
@@ -520,7 +564,7 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
       const handler = handlers[m.t];
       try {
         if (!handler) fail('unknown', '알 수 없는 요청입니다.');
-        if (!conn.user && m.t !== 'register' && m.t !== 'login') fail('auth', '먼저 로그인해 주세요.');
+        if (!conn.user && m.t !== 'register' && m.t !== 'login' && m.t !== 'password.forgot') fail('auth', '먼저 로그인해 주세요.');
         const known = (m.t === 'file.end' || m.t === 'file.done' || m.t === 'file.cancel') && transfers.has(m.transferId); // 처리 전에 확인(처리하면 사라진다)
         const result = handler(conn, m);
         if (!NO_REPLY.has(m.t)) send(conn, { t: 'ok', id: m.id, ...result });
@@ -539,6 +583,7 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
         else if (tr.receiver === conn) endTransfer(id, [tr.sender], '받는 사람의 연결이 끊어졌습니다.');
       }
       logger.log('접속 종료', { ...who(conn), 접속시간: `${Math.round((Date.now() - conn.since) / 1000)}초` });
+      if (conn.user) { try { q('UPDATE users SET last_seen = ? WHERE id = ?').run(now(), conn.user.id); } catch { /* 종료 중 */ } }
       if (!conn.user) return;
       const set = online.get(conn.user.id);
       set?.delete(conn);
@@ -567,12 +612,73 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
     updateInfo,
     // 새 설치 파일을 등록(또는 해제)한 뒤 호출: 접속 중인 클라이언트에게 바로 알린다
     announceUpdate() { const update = updateInfo(); sendAll({ t: 'update.available', update }); logger.log(update ? '업데이트 등록' : '업데이트 해제', update ? { 버전: update.version, 크기: update.size } : {}); return update; },
+    // ---------- 관리자 기능(서버 화면 전용, 접속자는 부를 수 없음) ----------
+    admin: {
+      users() {
+        return q('SELECT id, nick, created, last_seen, suspended, must_change FROM users ORDER BY nick').all().map((u) => ({
+          id: u.id, nick: u.nick, created: u.created, lastSeen: u.last_seen, suspended: !!u.suspended, mustChange: !!u.must_change, online: online.has(u.id),
+          rooms: q('SELECT COUNT(*) AS n FROM members WHERE user_id = ?').get(u.id).n,
+          resetRequested: !!q('SELECT 1 FROM reset_requests WHERE user_id = ? AND done = 0').get(u.id),
+        }));
+      },
+      requests() {
+        return q(`SELECT r.id, r.user_id, u.nick, r.ip, r.created FROM reset_requests r JOIN users u ON u.id = r.user_id WHERE r.done = 0 ORDER BY r.id`).all()
+          .map((r) => ({ id: r.id, userId: r.user_id, nick: r.nick, ip: r.ip, created: r.created }));
+      },
+      // 임시 비밀번호를 만들어 돌려준다(기록에는 남기지 않음). 그 사람의 로그인은 모두 끊기고, 다음 로그인 때 새 비밀번호를 정하게 된다
+      resetPassword(userId) {
+        const u = userById(userId);
+        if (!u) throw new ChatError('no_user', '없는 사용자입니다.');
+        const temp = tempPassword();
+        q('UPDATE users SET pass = ?, must_change = 1 WHERE id = ?').run(hashPassword(temp), u.id);
+        q('DELETE FROM sessions WHERE user_id = ?').run(u.id);
+        q('UPDATE reset_requests SET done = 1 WHERE user_id = ?').run(u.id);
+        kickUser(u.id, 'reset');
+        logger.log('관리자: 비밀번호 초기화', { 닉네임: u.nick });
+        return { nick: u.nick, temp };
+      },
+      setSuspended(userId, on) {
+        const u = userById(userId);
+        if (!u) throw new ChatError('no_user', '없는 사용자입니다.');
+        q('UPDATE users SET suspended = ? WHERE id = ?').run(on ? 1 : 0, u.id);
+        if (on) { q('DELETE FROM sessions WHERE user_id = ?').run(u.id); kickUser(u.id, 'suspended'); }
+        logger.log(on ? '관리자: 계정 정지' : '관리자: 정지 해제', { 닉네임: u.nick });
+        return { nick: u.nick, suspended: !!on };
+      },
+      logout(userId) {
+        const u = userById(userId);
+        if (!u) throw new ChatError('no_user', '없는 사용자입니다.');
+        q('DELETE FROM sessions WHERE user_id = ?').run(u.id);
+        kickUser(u.id, 'logout');
+        logger.log('관리자: 강제 로그아웃', { 닉네임: u.nick });
+        return { nick: u.nick };
+      },
+      dismissRequest(id) { q('UPDATE reset_requests SET done = 1 WHERE id = ?').run(id); },
+      rooms() {
+        return q(`SELECT r.id, r.name, r.is_public, r.created, u.nick AS owner,
+                    (SELECT COUNT(*) FROM members m WHERE m.room_id = r.id) AS members,
+                    (SELECT COUNT(*) FROM messages x WHERE x.room_id = r.id) AS messages,
+                    (SELECT MAX(ts) FROM messages x WHERE x.room_id = r.id) AS last
+                  FROM rooms r LEFT JOIN users u ON u.id = r.owner_id ORDER BY r.name`).all()
+          .map((r) => ({ id: r.id, name: r.name, isPublic: !!r.is_public, created: r.created, owner: r.owner, members: r.members, messages: r.messages, last: r.last }));
+      },
+      // 방 삭제: 구성원 화면에서 방이 사라지고, 그 방의 대화·알림·초대도 지운다
+      deleteRoom(roomId) {
+        const r = q('SELECT id, name FROM rooms WHERE id = ?').get(roomId);
+        if (!r) throw new ChatError('no_room', '없는 방입니다.');
+        const ids = memberIds(r.id);
+        removeRoom(r.id);
+        sendUsers(ids, { t: 'room.left', roomId: r.id, reason: 'deleted' });
+        logger.log('관리자: 방 삭제', { 방: `${r.name}(#${r.id})`, 구성원: ids.length });
+        return { name: r.name };
+      },
+    },
     // 서버 화면용 현황: 지금 접속한 사람과 전체 개수
     status() {
       const connections = [];
       for (const set of online.values()) for (const c of set) connections.push({ ip: c.ip, nick: c.user.nick, since: c.since, version: c.clientVersion || null, platform: c.clientPlatform || null });
       const count = (table) => q(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
-      return { connections, waiting: wss.clients.size - connections.length, users: count('users'), rooms: count('rooms'), messages: count('messages') };
+      return { connections, waiting: wss.clients.size - connections.length, users: count('users'), rooms: count('rooms'), messages: count('messages'), resetRequests: q('SELECT COUNT(*) AS n FROM reset_requests WHERE done = 0').get().n };
     },
     // reason: 'stop'(운영자가 끔) | 'restart'(설정을 바꿔 다시 시작) — 접속자 화면에 이유를 알린다
     close({ reason = 'stop' } = {}) {
