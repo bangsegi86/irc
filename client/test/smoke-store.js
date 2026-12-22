@@ -68,7 +68,7 @@ async function run() {
   fs.writeFileSync(mine, crypto.randomBytes(200_000));
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [mine] });
   await js(`btnAttach.click()`);
-  await until(() => js(`${card('회의 자료.txt')}?.querySelector('.storeTag.ok')?.textContent === ${JSON.stringify(`서버에 보관됨 · ${expectedExpiry()}`)}`), '내 파일 서버 보관 표시');
+  await until(() => js(`${card('회의 자료.txt')}?.querySelector('.storeTag.ok')?.textContent === ${JSON.stringify(`${expectedExpiry()} 보관`)}`), '내 파일 서버 보관 표시');
   const stored = await p.next('msg.file');
   const got = await fetch(`${HTTP}/files/${stored.msgId}`, { headers: { authorization: `Bearer ${pr.token}` } });
   assert.ok(Buffer.from(await got.arrayBuffer()).equals(fs.readFileSync(mine)), '상대가 서버에서 받은 내용이 원본과 같아야 함');
@@ -103,9 +103,30 @@ async function run() {
   await p2.req('login', { nick: '맡기는사람', password: 'pass1234' });
   await p2.req('msg.send', { roomId: room.id, file: { fileId: crypto.randomUUID(), name: '동영상.mp4', size: 5 * 1024 * 1024, mime: 'video/mp4' } });
   p2.ws.close();
-  await until(() => js(`${card('동영상.mp4')}?.querySelector('.status')?.textContent === '보낸 사람이 접속해 있을 때 받을 수 있습니다.'`), '큰 파일 안내');
+  await until(() => js(`${card('동영상.mp4')}?.querySelector('.status')?.textContent === '보낸 사람이 접속하면 받을 수 있음'`), '큰 파일 안내');
   await js(`document.querySelector('#messages').scrollTop = 1e9`);
-  await shot('client-stored.png');
+  // 카드가 대화를 가리지 않게: 파일은 한 줄 높이, 사진은 180px 이하, 이름이 길어도 넘치지 않음
+  const h = (name) => js(`Math.round(${card(name)}.getBoundingClientRect().height)`);
+  for (const n of ['회의 자료.txt', '계약서.pdf', '동영상.mp4']) assert.ok(await h(n) <= 52, `${n} 카드 높이 ${await h(n)}`);
+  const p3 = peer(); await p3.open;
+  await p3.req('login', { nick: '맡기는사람', password: 'pass1234' });
+  const say = (text) => p3.req('msg.send', { roomId: room.id, text });
+  await say('사진 하나 더 올립니다. 이 정도 크기면 괜찮을까요?');
+  const W = 1200, H = 800, big = Buffer.alloc(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; big[i] = 200 - y / 8; big[i + 1] = 120 + x / 12; big[i + 2] = 90 + y / 8; big[i + 3] = 255; }
+  const long = '2026년 하반기 디자인 개선 회의 화면 시안 최종 수정본 (팀장님 검토 완료).png';
+  const bigPng = nativeImage.createFromBitmap(big, { width: W, height: H }).toPNG();
+  const { msg: lm } = await p3.req('msg.send', { roomId: room.id, file: { fileId: crypto.randomUUID(), name: long, size: bigPng.length, mime: 'image/png' } });
+  await fetch(`${HTTP}/files/${lm.id}`, { method: 'PUT', headers: { authorization: `Bearer ${pr.token}` }, body: bigPng });
+  await say('확인하시고 의견 주세요.');
+  p3.ws.close();
+  await until(() => js(`${card(long)}?.querySelector('img')?.naturalWidth === ${W}`), '큰 사진 표시', 40000);
+  const im = await js(`(() => { const r = ${card(long)}.querySelector('img').getBoundingClientRect(); return [r.width, r.height]; })()`);
+  assert.ok(im[0] <= 280 && im[1] <= 180, `사진 크기 ${im}`);
+  assert.ok(await js(`messages.scrollWidth <= messages.clientWidth`), '옆으로 넘치지 않음');
+  await js(`document.querySelector('#messages').scrollTop = 1e9`);
+  await js(`window.api.setTheme('light')`); await shot('client-stored.png');
+  await js(`window.api.setTheme('dark')`); await shot('client-stored-dark.png');
 
   console.log(`STORE_OK shots=${shots}`);
 }

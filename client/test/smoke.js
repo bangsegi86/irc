@@ -357,7 +357,7 @@ async function run() {
 
   // 6-2. 이미 받은 파일도 '다시 받기'로 한 번 더 받을 수 있다(새 이름으로 저장)
   step('6-2');
-  await until(() => js(win, `(() => { const b = [...document.querySelectorAll('.file .row button')].find((x) => x.textContent === '다시 받기'); if (b) b.click(); return !!b; })()`), '다시 받기 버튼');
+  await until(() => js(win, `(() => { const b = [...document.querySelectorAll('.file .row button')].find((x) => x.ariaLabel === '다시 받기'); if (b) b.click(); return !!b; })()`), '다시 받기 버튼');
   const offer2 = await b.next('file.offer');
   await b.req('file.accept', { transferId: offer2.transferId });
   await b.next('file.go');
@@ -367,7 +367,7 @@ async function run() {
   b.emit('file.end', { transferId: offer2.transferId });
   await until(() => fs.existsSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경 (1).png')), '다시 받은 파일 저장');
   assert.ok(fs.readFileSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경 (1).png')).equals(png), '다시 받은 파일도 원본과 같아야 함');
-  await until(() => js(win, `[...document.querySelectorAll('.file .row button')].some((x) => x.textContent === '다시 받기') && !document.querySelector('.file .bar')`), '다시 받은 뒤 카드 복귀');
+  await until(() => js(win, `[...document.querySelectorAll('.file .row button')].some((x) => x.ariaLabel === '다시 받기') && !document.querySelector('.file .bar')`), '다시 받은 뒤 카드 복귀');
 
   // 7. 1:1 대화: 기본은 본 창 안에서 열린다
   step('7');
