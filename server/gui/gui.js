@@ -28,7 +28,7 @@ const KIND_CAT = {
   '접속 시도': 'conn', '접속 종료': 'conn',
   '가입': 'login', '닉네임 변경': 'login', '로그인 성공': 'login', '로그인 실패': 'login', '가입 실패': 'login',
   '방 생성': 'room', '방 입장': 'room', '방 나감': 'room', '초대': 'room', '초대 수락': 'room', '초대 거절': 'room',
-  '메시지': 'msg', '1:1 메시지': 'msg', '호출': 'msg',
+  '메시지': 'msg', '1:1 메시지': 'msg', '호출': 'msg', '대화 검색': 'msg',
   '파일 요청': 'file', '파일 전송 시작': 'file', '파일 전송 완료': 'file', '파일 전송 취소': 'file', '파일 원본 없음': 'file',
   '서버 시작': 'server', '서버 중지': 'server', '서버 시작 실패': 'server', '요청 실패': 'server',
   '업데이트 등록': 'server', '업데이트 해제': 'server', '업데이트 받기': 'file',
@@ -64,6 +64,7 @@ function describe(kind, f) {
     case '초대 거절': return ['초대를 거절했습니다', ''];
     case '메시지': return [`방 '${f.방}' 에 메시지를 보냈습니다`, [f.파일크기 != null ? `파일 ${size(f.파일크기)}` : `${f.글자수}자`, f.서식 && '서식 있음', f.답글 && '답글', f.번호 && `#${f.번호}`].filter(Boolean).join(' · ')];
     case '1:1 메시지': return [`${f.상대} 님에게 1:1 메시지를 보냈습니다`, [f.파일크기 != null ? `파일 ${size(f.파일크기)}` : `${f.글자수}자`, f.서식 && '서식 있음', f.답글 && '답글', f.번호 && `#${f.번호}`].filter(Boolean).join(' · ')];
+    case '대화 검색': return [`대화를 검색했습니다`, [f.범위, f.결과 != null && `${f.결과}건`].filter(Boolean).join(' · ')];
     case '호출': return [`${f.대상} 님을 호출했습니다`, [f.방 && `방 '${f.방}'`, f.상대접속 === '예' ? '상대 접속 중' : '상대 자리 비움(다음 접속 때 전달)'].filter(Boolean).join(' · ')];
     case '파일 요청': return ['파일 받기를 요청했습니다', [f.크기 != null && size(f.크기), f.전송번호 && `전송 ${f.전송번호}`, f.메시지번호 && `메시지 #${f.메시지번호}`].filter(Boolean).join(' · ')];
     case '파일 전송 시작': return ['파일을 보내기 시작했습니다', [f.방식, f.전송번호 && `전송 ${f.전송번호}`].filter(Boolean).join(' · ')];

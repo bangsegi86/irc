@@ -332,17 +332,61 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
       return { msg };
     },
 
+    // 지난 대화: before(그보다 오래된 것), after(그보다 새로운 것), around(그 메시지 앞뒤 — 검색 결과로 이동할 때)
     history(conn, m) {
       const limit = Math.min(Math.max(Number(m.limit) || 50, 1), 200);
-      const before = Number(m.before) || Number.MAX_SAFE_INTEGER;
-      let rows;
+      let where, arg;
       if (m.roomId != null) {
         if (!isMember(m.roomId, conn.user.id)) fail('not_member', '이 방의 구성원이 아닙니다.');
-        rows = q('SELECT * FROM messages WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT ?').all(m.roomId, before, limit);
+        where = 'room_id = ?'; arg = m.roomId;
       } else {
-        rows = q('SELECT * FROM messages WHERE dm_key = ? AND id < ? ORDER BY id DESC LIMIT ?').all(dmKey(conn.user.id, Number(m.peerId)), before, limit);
+        where = 'dm_key = ?'; arg = dmKey(conn.user.id, Number(m.peerId));
       }
-      return { messages: rows.reverse().map(msgView) };
+      const older = (id, n) => q(`SELECT * FROM messages WHERE ${where} AND id < ? ORDER BY id DESC LIMIT ?`).all(arg, id, n).reverse();
+      const newer = (id, n) => q(`SELECT * FROM messages WHERE ${where} AND id > ? ORDER BY id ASC LIMIT ?`).all(arg, id, n);
+      let rows, latest;
+      if (m.around != null) {
+        const center = Number(m.around);
+        const half = Math.floor(limit / 2);
+        const after = newer(center - 1, half + 1);
+        rows = [...older(center, half), ...after];
+        latest = after.length < half + 1;
+      } else if (m.after != null) {
+        rows = newer(Number(m.after), limit);
+        latest = rows.length < limit;
+      } else {
+        rows = older(Number(m.before) || Number.MAX_SAFE_INTEGER, limit);
+        latest = m.before == null;
+      }
+      return { messages: rows.map(msgView), latest };
+    },
+
+    // 대화 검색: 지금 대화(roomId 또는 peerId) 또는 내가 볼 수 있는 모든 대화에서 글자·파일 이름으로 찾는다
+    'msg.search'(conn, m) {
+      const words = String(m.q || '').trim().split(/\s+/).filter(Boolean).slice(0, 5);
+      if (!words.length) fail('empty', '찾을 말을 입력해 주세요.');
+      const esc = (w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      const match = words.map(() => "(text LIKE ? ESCAPE '\\' OR json_extract(file, '$.name') LIKE ? ESCAPE '\\')").join(' AND ');
+      const likeArgs = words.flatMap((w) => [esc(w), esc(w)]);
+      let scope, scopeArgs;
+      if (m.roomId != null) {
+        if (!isMember(m.roomId, conn.user.id)) fail('not_member', '이 방의 구성원이 아닙니다.');
+        scope = 'room_id = ?'; scopeArgs = [m.roomId];
+      } else if (m.peerId != null) {
+        scope = 'dm_key = ?'; scopeArgs = [dmKey(conn.user.id, Number(m.peerId))];
+      } else {
+        scope = "(room_id IN (SELECT room_id FROM members WHERE user_id = ?) OR dm_key LIKE ? OR dm_key LIKE ?)";
+        scopeArgs = [conn.user.id, `${conn.user.id}:%`, `%:${conn.user.id}`];
+      }
+      const rows = q(`SELECT * FROM messages WHERE ${scope} AND ${match} ORDER BY id DESC LIMIT 101`).all(...scopeArgs, ...likeArgs)
+        .filter((r) => r.room_id != null || r.dm_key.split(':').map(Number).includes(conn.user.id));
+      const results = rows.slice(0, 100).map((r) => {
+        const v = msgView(r);
+        if (r.room_id != null) v.roomName = q('SELECT name FROM rooms WHERE id = ?').get(r.room_id)?.name;
+        else v.peer = userById(r.dm_key.split(':').map(Number).find((id) => id !== conn.user.id) ?? conn.user.id);
+        return v;
+      });
+      return { results, more: rows.length > 100 };
     },
 
     call(conn, m) {
@@ -435,6 +479,7 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
   const LOGGED = {
     register: (c) => ['가입', { ...who(c), 버전: c.clientVersion }],
     login: (c, m) => ['로그인 성공', { ...who(c), 방식: m.token ? '자동 로그인' : '비밀번호', 버전: c.clientVersion }],
+    'msg.search': (c, m, r) => ['대화 검색', { ...who(c), 범위: m.roomId != null ? roomLabel(m.roomId) : m.peerId != null ? '1:1' : '모든 대화', 결과: r.results.length }],
     'user.rename': (c, m, r) => ['닉네임 변경', { ...who(c), 이전: r.before }],
     'room.create': (c, m, r) => ['방 생성', { ...who(c), 방: roomLabel(r.room.id), 공개: r.room.isPublic ? '예' : '아니오' }],
     'room.join': (c, m) => ['방 입장', { ...who(c), 방: roomLabel(m.roomId) }],
@@ -529,18 +574,22 @@ export function startServer({ port = 7070, host = '0.0.0.0', dbPath = ':memory:'
       const count = (table) => q(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
       return { connections, waiting: wss.clients.size - connections.length, users: count('users'), rooms: count('rooms'), messages: count('messages') };
     },
-    close() {
+    // reason: 'stop'(운영자가 끔) | 'restart'(설정을 바꿔 다시 시작) — 접속자 화면에 이유를 알린다
+    close({ reason = 'stop' } = {}) {
+      for (const c of wss.clients) if (c.readyState === 1) c.send(JSON.stringify({ t: 'server.closing', reason })); // 로그인 전 연결에도 알린다
       clearInterval(sweeper);
       logger.log('서버 중지', {});
       logger.close();
       for (const tr of transfers.values()) clearTimeout(tr.timer);
-      for (const c of wss.clients) c.terminate();
-      return new Promise((resolve) => {
+      // 알림이 실제로 전달되도록 정상 종료로 닫고, 잠시 뒤에도 남은 연결은 끊는다
+      for (const c of wss.clients) c.close(1001, reason);
+      return new Promise((r) => setTimeout(r, 150)).then(() => new Promise((resolve) => {
+        for (const c of wss.clients) c.terminate();
         wss.close(() => {});
         httpServer.closeAllConnections?.();
         if (!httpServer.listening) { try { db.close(); } catch { /* 이미 닫힘 */ } return resolve(); }
         httpServer.close(() => { try { db.close(); } catch { /* 이미 닫힘 */ } resolve(); });
-      });
+      }));
     },
   };
 }

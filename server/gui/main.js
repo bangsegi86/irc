@@ -129,11 +129,11 @@ async function startSrv() {
   pushState();
 }
 
-async function stopSrv() {
+async function stopSrv(reason = 'stop') {
   if (!server) return;
   const s = server;
   server = null;
-  await s.close();
+  await s.close({ reason });
   state = { running: false, error: null, startedAt: null, port: settings.port };
   if (!settings.log) note('서버 중지', {});
   pushState();
@@ -201,7 +201,7 @@ async function setup() {
     try { app.setLoginItemSettings({ openAtLogin: settings.launchAtLogin }); } catch { /* 지원하지 않는 환경 */ }
     const needRestart = ['port', 'serverPassword', 'retentionDays', 'log', 'logDays'].some((k) => before[k] !== settings[k]);
     const wasRunning = !!server;
-    if (wasRunning && needRestart) { await stopSrv(); await startSrv(); }
+    if (wasRunning && needRestart) { await stopSrv('restart'); await startSrv(); }
     pushState();
     return { state: publicState(), restarted: wasRunning && needRestart };
   });

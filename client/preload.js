@@ -4,6 +4,10 @@ const call = (channel) => (...args) => ipcRenderer.invoke(channel, ...args);
 
 contextBridge.exposeInMainWorld('api', {
   openDm: call('dm:open'),
+  dmWindowOpen: call('dm:windowOpen'),
+  dmToMain: call('dm:toMain'),
+  diagnose: call('net:diagnose'),
+  pickBackground: call('bg:pick'),
   dmIncoming: call('dm:incoming'),
   notify: call('notify'),
   setBadge: call('badge:set'),

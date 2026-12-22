@@ -59,7 +59,7 @@ async function run() {
   await app.whenReady();
   const win = await until(() => BrowserWindow.getAllWindows()[0], '주 창 생성');
   const js = (w, code) => w.webContents.executeJavaScript(code, true);
-  const shot = async (w, name) => fs.writeFileSync(path.join(shots, name), (await w.capturePage()).toPNG());
+  const shot = async (w, name) => { await sleep(400); fs.writeFileSync(path.join(shots, name), (await w.capturePage()).toPNG()); };
   await until(() => js(win, `!document.getElementById('login').hidden`), '로그인 화면');
 
   const b = peer();
@@ -228,8 +228,8 @@ async function run() {
     await shot(win, `theme-${theme}.png`);
   }
   assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, 'user', 'settings.json'), 'utf8')).theme, 'light');
-  await js(win, `btnTheme.click()`);
-  await until(() => js(win, `btnTheme.textContent === '어둡게'`), '밝기 버튼으로 전환');
+  await js(win, `pTheme.value = 'dark'; pTheme.dispatchEvent(new Event('change'))`);
+  await until(() => js(win, `getComputedStyle(document.body).backgroundColor === 'rgb(39, 42, 49)'`), '설정 창의 밝기 선택으로 전환');
   await shot(win, 'rich.png');
 
   // 4-6. 서버 주소 변경: 틀린 주소면 안내 후 원래 연결 유지, 맞는 주소면 로그인 유지한 채 옮겨 붙음
@@ -355,17 +355,58 @@ async function run() {
   assert.ok(fs.readFileSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경.png')).equals(png), '저장된 이미지가 원본과 같아야 함');
   await shot(win, 'main.png');
 
-  // 7. 1:1 창
+  // 6-2. 이미 받은 파일도 '다시 받기'로 한 번 더 받을 수 있다(새 이름으로 저장)
+  step('6-2');
+  await until(() => js(win, `(() => { const b = [...document.querySelectorAll('.file .row button')].find((x) => x.textContent === '다시 받기'); if (b) b.click(); return !!b; })()`), '다시 받기 버튼');
+  const offer2 = await b.next('file.offer');
+  await b.req('file.accept', { transferId: offer2.transferId });
+  await b.next('file.go');
+  const head2 = Buffer.alloc(4); head2.writeUInt32BE(offer2.transferId);
+  b.ws.send(Buffer.concat([head2, png]));
+  await b.next('file.ack');
+  b.emit('file.end', { transferId: offer2.transferId });
+  await until(() => fs.existsSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경 (1).png')), '다시 받은 파일 저장');
+  assert.ok(fs.readFileSync(path.join(tmp, 'downloads', 'Sarangbang', '풍경 (1).png')).equals(png), '다시 받은 파일도 원본과 같아야 함');
+  await until(() => js(win, `[...document.querySelectorAll('.file .row button')].some((x) => x.textContent === '다시 받기') && !document.querySelector('.file .bar')`), '다시 받은 뒤 카드 복귀');
+
+  // 7. 1:1 대화: 기본은 본 창 안에서 열린다
   step('7');
+  const roomMsgCount = await js(win, `document.querySelectorAll('#messages .msg').length`);
+  const meId = (await b.req('users.list')).users.find((u) => u.nick === myNick).id;
   await js(win, `document.querySelector('#userList li').click()`);
-  const dm = await until(() => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('dm=')), '1:1 창 열림');
-  await until(() => js(dm, `!document.getElementById('composer').hidden`), '1:1 창 준비');
-  await b.req('msg.send', { toUserId: (await b.req('users.list')).users.find((u) => u.nick === myNick).id, text: '1:1로 따로 이야기해요' });
-  await until(() => js(dm, `document.querySelectorAll('.msg').length === 1`), '1:1 메시지 표시');
-  await js(dm, `input.textContent='좋아요'; composer.requestSubmit()`);
+  await until(() => js(win, `chatTitle.textContent === ${JSON.stringify(`${peerNick} 님과 1:1 대화`)} && !btnPopout.hidden && !btnCloseDm.hidden && btnPopin.hidden && members.hidden && document.querySelector('#userList li.active')`), '본 창에서 1:1 대화 열림');
+  assert.equal(BrowserWindow.getAllWindows().filter((w) => w.webContents.getURL().includes('dm=')).length, 0, '새 창이 뜨면 안 됨');
+  await b.req('msg.send', { toUserId: meId, text: '1:1로 따로 이야기해요' });
+  await until(() => js(win, `[...document.querySelectorAll('#messages .msg .text')].some((n) => n.textContent === '1:1로 따로 이야기해요')`), '본 창에 1:1 메시지 표시');
+  await js(win, `input.textContent='좋아요'; composer.requestSubmit()`);
   assert.equal((await b.next('msg', (e) => e.msg.dm && e.msg.text === '좋아요')).msg.from.nick, myNick);
-  assert.equal(await js(win, `document.querySelectorAll('#messages .msg').length`), 10, '1:1 메시지는 방에 나타나지 않아야 함');
+  await shot(win, 'dm-main.png');
+
+  // 7-2. '새 창으로' → 따로 뜬 창에서 이어지고, 본 창은 원래 방으로 돌아간다
+  step('7-2');
+  await js(win, `btnPopout.click()`);
+  let dm = await until(() => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('dm=')), '1:1 새 창 열림');
+  await until(() => js(dm, `!document.getElementById('composer').hidden && document.querySelectorAll('.msg').length === 2 && !btnPopin.hidden && btnPopout.hidden`), '새 창에 지난 1:1 대화 표시');
+  await until(() => js(win, `chatTitle.textContent === ${JSON.stringify(roomName)}`), '본 창은 방으로 복귀');
+  assert.equal(await js(win, `document.querySelectorAll('#messages .msg').length`), roomMsgCount, '1:1 메시지는 방에 나타나지 않아야 함');
+  await b.req('msg.send', { toUserId: meId, text: '새 창에서 받아요' });
+  await until(() => js(dm, `document.querySelectorAll('.msg').length === 3`), '새 창이 1:1 메시지를 받음');
   await shot(dm, 'dm.png');
+
+  // 7-3. 새 창의 '본 창으로' → 창이 닫히고 본 창에서 같은 대화가 열린다. ✕ 는 방으로 돌아간다
+  step('7-3');
+  await js(dm, `btnPopin.click()`).catch(() => {});
+  await until(() => dm.isDestroyed(), '새 창 닫힘');
+  await until(() => js(win, `chatTitle.textContent === ${JSON.stringify(`${peerNick} 님과 1:1 대화`)} && document.querySelectorAll('#messages .msg').length === 3`), '본 창에서 다시 열림');
+  await js(win, `btnCloseDm.click()`);
+  await until(() => js(win, `chatTitle.textContent === ${JSON.stringify(roomName)} && btnCloseDm.hidden`), '닫으면 방으로');
+
+  // 7-4. 설정에서 '처음부터 새 창으로'를 켜면 바로 새 창이 뜬다
+  step('7-4');
+  await js(win, `(() => { state.prefs.dmPopup = true; savePrefs(); document.querySelector('#userList li').click(); })()`);
+  dm = await until(() => BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.webContents.getURL().includes('dm=')), '설정에 따라 새 창');
+  await until(() => js(dm, `!document.getElementById('composer').hidden`), '1:1 창 준비');
+  await js(win, `(() => { state.prefs.dmPopup = false; savePrefs(); })()`);
 
   // 8. 창 닫기 → 트레이, 호출 → 우측 하단 팝업 → 팝업을 누르면 해당 방으로 이동
   step('8');
@@ -405,6 +446,74 @@ async function run() {
   await until(() => js(win, `document.querySelectorAll('#noticeList .notice').length === 1`), '알림을 누르면 내역에서 빠짐');
   await js(win, `btnNoticeClear.click()`);
   await until(() => js(win, `document.querySelector('#noticeList .none') && btnNoticeClear.hidden`), '모두 지우기');
+
+  // 10. 대화 검색: 찾고, 누르면 그 메시지로 이동한다. 지난 대화를 보는 중에는 '최근 대화로'
+  step('10');
+  await b.req('msg.send', { roomId: room.id, text: '검색표적 회의실은 3층입니다' });
+  for (let i = 1; i <= 60; i++) await b.req('msg.send', { roomId: room.id, text: `채우기 ${i}` });
+  await until(() => js(win, `[...document.querySelectorAll('#messages .msg .text')].some((n) => n.textContent === '채우기 60')`), '많은 메시지 도착');
+  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true }))`);
+  await until(() => js(win, `!searchPanel.hidden && members.hidden && document.activeElement === searchInput && scopeHere.textContent === '이 방'`), 'Ctrl+F 로 검색 열림');
+  await js(win, `searchInput.value = '검색표적 3층'; searchInput.dispatchEvent(new Event('input'))`);
+  await until(() => js(win, `document.querySelectorAll('#searchResults li').length === 1 && document.querySelectorAll('#searchResults mark').length === 2`), '검색 결과(낱말 강조)');
+  await shot(win, 'search.png');
+  await js(win, `document.querySelector('#searchResults li').click()`);
+  await until(() => js(win, `(() => { const m = [...document.querySelectorAll('#messages .msg')].find((x) => x.textContent.includes('검색표적')); return !!m && m.classList.contains('flash') && !jumpBar.hidden && !searchPanel.hidden; })()`), '검색 결과로 이동해 반짝임, 지난 대화 표시줄');
+  await b.req('msg.send', { roomId: room.id, text: '지난 대화 보는 중에 온 메시지' });
+  await until(() => js(win, `jumpBar.classList.contains('news') && ![...document.querySelectorAll('#messages .msg .text')].some((n) => n.textContent === '지난 대화 보는 중에 온 메시지')`), '새 메시지 알림(중간에 끼우지 않음)');
+  await js(win, `btnJumpLatest.click()`);
+  await until(() => js(win, `jumpBar.hidden && [...document.querySelectorAll('#messages .msg .text')].pop().textContent === '지난 대화 보는 중에 온 메시지'`), '최근 대화로 돌아옴');
+  await js(win, `document.querySelector('#searchForm input[value="all"]').click(); searchInput.value = '따로 이야기'; searchInput.dispatchEvent(new Event('input'))`);
+  await until(() => js(win, `document.querySelectorAll('#searchResults li').length === 1 && document.querySelector('#searchResults .where').textContent.startsWith('1:1')`), '모든 대화에서 1:1 메시지 찾기');
+  await js(win, `document.querySelector('#searchResults li').click()`);
+  await until(() => js(win, `chatTitle.textContent.includes('1:1 대화') && [...document.querySelectorAll('#messages .msg.flash')].length === 1`), '1:1 결과로 이동(본 창)');
+  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  await until(() => js(win, `searchPanel.hidden`), 'Esc 로 검색 닫힘');
+  await js(win, `btnCloseDm.click()`);
+
+  // 11. 화면 설정: 글자 크기·글꼴·배경(색·사진)·기본값
+  step('11');
+  await js(win, `btnPrefs.click()`);
+  await until(() => js(win, `!prefs.hidden && pFont.options.length > 2`), '설정 창과 글꼴 목록');
+  await js(win, `pFontSize.value = 20; pFontSize.dispatchEvent(new Event('input'))`);
+  assert.equal(await js(win, `getComputedStyle(document.querySelector('#messages .msg .text')).fontSize`), '20px', '대화 글자 크기');
+  assert.equal(await js(win, `getComputedStyle(input).fontSize`), '21px', '입력란 글자 크기');
+  await js(win, `pFontSize.value = 11; pFontSize.dispatchEvent(new Event('input'))`);
+  assert.equal(await js(win, `getComputedStyle(document.querySelector('#messages .msg .text')).fontSize`), '11px', '더 작게도');
+  const fontName = await js(win, `pFont.options[1].value`);
+  await js(win, `pFont.selectedIndex = 1; pFont.dispatchEvent(new Event('change'))`);
+  assert.ok((await js(win, `getComputedStyle(document.querySelector('#messages .msg .text')).fontFamily`)).includes(fontName), '고른 글꼴 적용');
+  await js(win, `pFont.value = '__custom'; pFont.dispatchEvent(new Event('change')); pFontCustom.value = '나눔고딕'; pFontCustom.dispatchEvent(new Event('input'))`);
+  assert.ok((await js(win, `getComputedStyle(document.querySelector('#messages .msg .text')).fontFamily`)).startsWith('나눔고딕'), '글꼴 직접 입력');
+  await js(win, `[...pBgSwatches.children].find((x) => x.textContent === '밤하늘').click()`);
+  assert.deepEqual(await js(win, `[getComputedStyle(messages).backgroundColor, messages.classList.contains('pal-dark')]`), ['rgb(29, 42, 63)', true], '어두운 배경 → 밝은 글자');
+  await js(win, `pBgColor.value = '#fff4cc'; pBgColor.dispatchEvent(new Event('input'))`);
+  assert.deepEqual(await js(win, `[getComputedStyle(messages).backgroundColor, messages.classList.contains('pal-light'), getComputedStyle(document.querySelector('#messages .msg .text')).color]`), ['rgb(255, 244, 204)', true, 'rgb(29, 33, 38)'], '밝은 배경 → 어두운 글자');
+  const bgFile = path.join(tmp, '배경.png');
+  fs.writeFileSync(bgFile, nativeImage.createFromBitmap(Buffer.alloc(64 * 64 * 4, 0x60), { width: 64, height: 64 }).toPNG());
+  const keepDialog = dialog.showOpenDialog;
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [bgFile] });
+  await js(win, `pBgImage.click()`);
+  await until(() => js(win, `getComputedStyle(messages).backgroundImage.includes('background-') && !pBgDimRow.hidden`), '사진 배경');
+  dialog.showOpenDialog = keepDialog;
+  await js(win, `pFontSize.value = 16; pFontSize.dispatchEvent(new Event('input'))`);
+  await shot(win, 'prefs.png');
+  const saved = await js(win, `JSON.parse(localStorage.getItem('sb.prefs'))`);
+  assert.deepEqual([saved.fontSize, saved.font, saved.bg], [16, '나눔고딕', 'image'], '설정 저장');
+  await js(win, `pReset.click()`);
+  assert.deepEqual(await js(win, `[messages.className, messages.style.backgroundImage, getComputedStyle(document.querySelector('#messages .msg .text')).fontSize]`), ['', '', '14px'], '기본값으로');
+  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  await until(() => js(win, `prefs.hidden`), 'Esc 로 설정 닫힘');
+
+  // 12. 도움말: F1, 목차, 연결 문제 안내
+  step('12');
+  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F1', bubbles: true }))`);
+  await until(() => js(win, `!help.hidden && helpNav.children.length >= 10`), '도움말 열림');
+  await js(win, `[...helpNav.children].find((x) => x.textContent === '서버에 연결되지 않을 때').click()`);
+  await until(() => js(win, `helpNav.querySelector('.on').textContent === '서버에 연결되지 않을 때'`), '목차로 이동');
+  await shot(win, 'help.png');
+  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  await until(() => js(win, `help.hidden`), '도움말 닫힘');
 
   console.log(`SMOKE_OK shots=${shots}`);
 }
