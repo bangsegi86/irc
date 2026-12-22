@@ -25,6 +25,9 @@ const state = {
   fileBoxes: new Map(),     // 메시지 ID -> 파일 표시 상자
   reconnectTimer: null, loggedIn: false,
   app: { version: '0', platform: '', packaged: false }, update: null, updateDismissed: null,
+  lastRoom: null,            // 1:1 대화를 닫으면 돌아갈 방
+  atLatest: true, newestId: null, loadingNewer: false, // 검색 결과로 이동해 지난 대화를 보는 중인지
+  conn: { attempt: 0, since: null, closeReason: null, timer: null, tick: null, nextAt: 0, diag: null }, // 서버 연결이 끊겼을 때
   stats: { p2p: 0, relay: 0 },  // 받은 파일 수(전송 방식별)
 };
 
@@ -64,13 +67,15 @@ const keyOf = (c) => `${c.type}:${c.id}`;
 const peerOf = (msg) => (msg.dm[0] === state.me.id ? msg.dm[1] : msg.dm[0]);
 
 // ---------------- 서버 연결 ----------------
+const connError = (message) => Object.assign(new Error(message), { kind: 'conn' });
+
 function connect(url) {
   return new Promise((resolve, reject) => {
     let ws;
-    try { ws = new WebSocket(url); } catch { return reject(new Error('서버 주소 형식이 올바르지 않습니다. 예: ws://192.168.0.10:7070')); }
+    try { ws = new WebSocket(url); } catch { return reject(Object.assign(connError('서버 주소 형식이 올바르지 않습니다. 예: 192.168.0.10:7070'), { badUrl: true })); }
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => { state.ws = ws; resolve(); };
-    ws.onerror = () => reject(new Error('서버에 연결할 수 없습니다. 주소와 서버 실행 여부를 확인해 주세요.'));
+    ws.onerror = () => reject(connError('서버에 연결할 수 없습니다.'));
     ws.onmessage = (e) => (typeof e.data === 'string' ? onJson(JSON.parse(e.data)) : onBinary(e.data));
     ws.onclose = () => { if (state.ws === ws) onDisconnect(); };
   });
@@ -78,7 +83,7 @@ function connect(url) {
 
 function request(t, body = {}) {
   return new Promise((resolve, reject) => {
-    if (!state.ws || state.ws.readyState !== 1) return reject(new Error('서버와 연결되어 있지 않습니다.'));
+    if (!state.ws || state.ws.readyState !== 1) return reject(connError('서버와 연결되어 있지 않습니다.'));
     const id = state.nextId++;
     if (t === 'login' || t === 'register') body = { ...body, client: { version: state.app.version, platform: state.app.platform } }; // 서버가 누가 구버전인지 알 수 있게
     state.pending.set(id, { resolve, reject });
@@ -86,28 +91,118 @@ function request(t, body = {}) {
   });
 }
 const emit = (t, body = {}) => { if (state.ws?.readyState === 1) state.ws.send(JSON.stringify({ t, ...body })); };
+const connected = () => state.ws?.readyState === 1;
 
 function onDisconnect() {
-  for (const p of state.pending.values()) p.reject(new Error('서버와 연결이 끊어졌습니다.'));
+  for (const p of state.pending.values()) p.reject(connError('서버와 연결이 끊어졌습니다.'));
   state.pending.clear();
-  for (const [id, tr] of state.incoming) failIncoming(id, '연결이 끊어졌습니다.');
+  for (const [id, tr] of state.incoming) failIncoming(id, '서버와 연결이 끊어졌습니다.');
   for (const out of state.outgoing.values()) abortOutgoing(out);
   state.outgoing.clear();
   if (!state.loggedIn) return;
-  $('banner').hidden = false;
-  clearTimeout(state.reconnectTimer);
-  state.reconnectTimer = setTimeout(reconnect, 3000);
+  state.conn.since ??= Date.now();
+  setOffline(true);
+  showConnProblem(); // 우선 짐작으로 보여 주고
+  diagnoseNow().then(() => showConnProblem()); // 원인을 확인해 고친다
+  scheduleReconnect();
+}
+
+// 끊긴 이유를 알아본다(서버 PC가 응답하는지, 사랑방 서버가 켜져 있는지)
+async function diagnoseNow(url = localStorage.getItem('sb.url')) {
+  try { state.conn.diag = await window.api.diagnose(url); } catch { state.conn.diag = null; }
+  return state.conn.diag;
+}
+
+// 사람이 읽을 안내: { title, detail, tips[] }
+function describeConn(diag, reason) {
+  const kind = diag?.kind;
+  if (!navigator.onLine || kind === 'nonet') return { title: '이 PC가 네트워크에 연결되어 있지 않습니다', detail: '와이파이나 랜선 연결을 확인해 주세요. 연결되면 자동으로 서버에 다시 붙습니다.', tips: [] };
+  if (reason === 'restart' && kind !== 'unreachable') return { title: '서버가 다시 시작하는 중입니다', detail: '서버 운영자가 설정을 바꿔 서버를 다시 켜고 있습니다. 잠시 후 자동으로 연결됩니다.', tips: [] };
+  if (reason === 'stop' && (kind === 'refused' || kind == null)) return { title: '서버 운영자가 서버를 껐습니다', detail: '서버가 다시 켜지면 자동으로 연결됩니다. 오래 걸리면 서버 운영자에게 알려 주세요.', tips: [] };
+  switch (kind) {
+    case 'refused': return { title: '서버 프로그램이 꺼져 있습니다', detail: '서버 PC는 응답하지만 사랑방 서버가 실행 중이 아닙니다.', tips: ['서버 PC에서 사랑방 서버를 켜 주세요.', '서버의 포트 번호가 바뀌었다면 "서버 주소 변경"에서 새 포트를 넣어 주세요.'] };
+    case 'unreachable': return { title: '서버 PC에 연결할 수 없습니다', detail: '서버 PC가 응답하지 않습니다.', tips: ['서버 PC가 꺼져 있거나 잠자기 상태인지 확인해 주세요.', '이 PC와 서버 PC가 같은 공유기(네트워크)에 있는지 확인해 주세요.', '서버 PC의 IP가 바뀌었다면 "서버 주소 변경"에서 새 주소를 넣어 주세요.'] };
+    case 'notfound': return { title: '서버 주소를 찾을 수 없습니다', detail: '주소에 오타가 있는지 확인해 주세요.', tips: ['서버 화면에 표시된 주소(예: 192.168.0.10:7070)를 그대로 넣어 주세요.'] };
+    case 'other': return { title: '그 주소에는 사랑방 서버가 아닌 다른 프로그램이 있습니다', detail: '포트 번호가 맞는지 확인해 주세요.', tips: ['서버 화면의 "참여자에게 알려 줄 주소"를 확인해 주세요.'] };
+    case 'bad-url': return { title: '서버 주소 형식이 올바르지 않습니다', detail: '예: 192.168.0.10:7070', tips: [] };
+    case 'ok': return { title: '서버에 다시 연결하는 중입니다', detail: '서버는 켜져 있습니다. 곧 연결됩니다.', tips: [] };
+    default: return { title: '서버와 연결이 끊겼습니다', detail: '원인을 확인하는 중입니다…', tips: [] };
+  }
+}
+
+function fillConnBox(box, info) {
+  box.querySelector('.connTitle').textContent = info.title;
+  box.querySelector('.connDetail').textContent = info.detail;
+  box.querySelector('.connTips').replaceChildren(...info.tips.map((t) => el('li', {}, t)));
+}
+
+function showConnProblem() {
+  if (!state.loggedIn || connected()) return;
+  const box = $('banner');
+  box.classList.remove('ok');
+  box.hidden = false;
+  fillConnBox(box, describeConn(state.conn.diag, state.conn.closeReason));
+  updateRetryText();
+}
+
+function updateRetryText() {
+  const since = state.conn.since ? `${fmtClock(state.conn.since)}부터 끊김` : '';
+  const left = Math.max(0, Math.ceil((state.conn.nextAt - Date.now()) / 1000));
+  const text = state.conn.nextAt ? (left > 0 ? `${left}초 뒤 다시 연결합니다 (${state.conn.attempt}번째)` : '연결하는 중…') : '';
+  for (const n of document.querySelectorAll('.connRetry')) n.textContent = [text, since].filter(Boolean).join(' · ');
+}
+
+const RETRY_SECONDS = [2, 3, 5, 10, 15, 30];
+function scheduleReconnect(run = reconnect) {
+  clearTimeout(state.conn.timer);
+  clearInterval(state.conn.tick);
+  state.conn.attempt++;
+  const wait = (state.conn.closeReason === 'restart' ? 2 : RETRY_SECONDS[Math.min(state.conn.attempt - 1, RETRY_SECONDS.length - 1)]) * 1000;
+  state.conn.nextAt = Date.now() + wait;
+  state.conn.timer = setTimeout(run, wait);
+  state.conn.tick = setInterval(updateRetryText, 1000);
+  updateRetryText();
+}
+
+function stopRetrying() {
+  clearTimeout(state.conn.timer);
+  clearInterval(state.conn.tick);
+  state.conn.nextAt = 0;
 }
 
 async function reconnect() {
   if (!state.loggedIn) return;
+  stopRetrying();
+  updateRetryText();
   try {
     await connect(localStorage.getItem('sb.url'));
     await enter(await request('login', { token: localStorage.getItem('sb.token') }));
   } catch (e) {
     if (e.code === 'bad_token') return logout();
-    state.reconnectTimer = setTimeout(reconnect, 3000);
+    if (connected()) { const ws = state.ws; state.ws = null; ws.close(); }
+    await diagnoseNow();
+    showConnProblem();
+    scheduleReconnect();
   }
+}
+
+// 다시 연결되었을 때: 잠깐 "다시 연결되었습니다"를 보여 주고 사라진다
+function showConnOk() {
+  const box = $('banner');
+  box.classList.add('ok');
+  box.hidden = false;
+  fillConnBox(box, { title: '다시 연결되었습니다', detail: state.conn.since ? `${fmtClock(state.conn.since)}부터 끊겼던 연결이 돌아왔습니다.` : '', tips: [] });
+  clearTimeout(showConnOk.timer);
+  showConnOk.timer = setTimeout(() => { if (connected()) box.hidden = true; }, 2500);
+}
+
+function setOffline(off) {
+  $('composer').classList.toggle('offline', off);
+  if (!off) setSendHint('');
+}
+function setSendHint(text) {
+  $('sendHint').textContent = text;
+  $('sendHint').classList.toggle('warn', !!text);
 }
 
 // ---------------- 업데이트: 서버에 등록된 새 버전을 서버에서 직접 받아 설치 ----------------
@@ -152,6 +247,7 @@ async function doUpdate() {
 
 // ---------------- 서버 주소 ----------------
 // '192.168.0.10', '192.168.0.10:8080', 'ws://...' 어느 형태로 넣어도 받아 준다(포트를 생략하면 7070)
+const normalizeUrlSafe = (v) => { try { return normalizeUrl(v); } catch { return String(v || ''); } };
 function normalizeUrl(value) {
   let u = String(value || '').trim();
   if (!u) throw new Error('서버 주소를 입력해 주세요.');
@@ -179,7 +275,7 @@ function probe(url) {
 async function changeServer(value) {
   const url = normalizeUrl(value);
   await probe(url);
-  clearTimeout(state.reconnectTimer);
+  stopRetrying();
   const dropWs = () => { const ws = state.ws; state.ws = null; ws?.close(); };
   state.loggedIn = false;
   dropWs();
@@ -192,8 +288,9 @@ async function changeServer(value) {
   } catch (e) {
     dropWs();
     state.loggedIn = true; // 실패하면 원래 주소로 되돌아간다
-    $('banner').hidden = false;
-    state.reconnectTimer = setTimeout(reconnect, 0);
+    state.conn.since ??= Date.now();
+    showConnProblem();
+    state.conn.timer = setTimeout(reconnect, 0);
     throw new Error(e.code === 'bad_token' ? '그 주소는 다른 서버로 보입니다(지금 로그인 정보가 없음). 왼쪽 아래 나가기를 누른 뒤 새 주소로 로그인해 주세요.' : e.message);
   }
 }
@@ -208,8 +305,18 @@ function askServer() {
 }
 
 // ---------------- 로그인 ----------------
+async function showLoginConnProblem(url) {
+  const diag = await window.api.diagnose(url).catch(() => null);
+  $('loginError').textContent = '';
+  const box = $('loginConn');
+  fillConnBox(box, describeConn(diag, null));
+  box.hidden = false;
+}
+
 async function doLogin(kind) {
   $('loginError').textContent = '';
+  $('loginConn').hidden = true;
+  stopLoginRetry();
   let url;
   try {
     url = normalizeUrl($('fUrl').value);
@@ -222,14 +329,42 @@ async function doLogin(kind) {
     localStorage.setItem('sb.nick', session.user.nick);
     await enter(session);
   } catch (e) {
-    $('loginError').textContent = e.message;
     state.ws?.close();
+    if (e.kind === 'conn' && url) await showLoginConnProblem(url);
+    else $('loginError').textContent = e.message;
+  }
+}
+
+// 프로그램을 켰는데 서버가 꺼져 있을 때: 저장된 로그인으로 계속 다시 시도한다(주소를 고치면 멈춤)
+const loginRetry = { timer: null, tick: null, attempt: 0, nextAt: 0 };
+function stopLoginRetry() { clearTimeout(loginRetry.timer); clearInterval(loginRetry.tick); loginRetry.nextAt = 0; $('loginConn').querySelector('.connRetry').textContent = ''; }
+function scheduleLoginRetry() {
+  stopLoginRetry();
+  loginRetry.attempt++;
+  loginRetry.nextAt = Date.now() + RETRY_SECONDS[Math.min(loginRetry.attempt - 1, RETRY_SECONDS.length - 1)] * 1000;
+  const show = () => { const left = Math.max(0, Math.ceil((loginRetry.nextAt - Date.now()) / 1000)); $('loginConn').querySelector('.connRetry').textContent = left ? `서버가 켜지면 자동으로 연결합니다 · ${left}초 뒤 다시 시도 (${loginRetry.attempt}번째)` : '연결하는 중…'; };
+  loginRetry.timer = setTimeout(tryResume, loginRetry.nextAt - Date.now());
+  loginRetry.tick = setInterval(show, 1000);
+  show();
+}
+async function tryResume() {
+  const url = localStorage.getItem('sb.url'), token = localStorage.getItem('sb.token');
+  if (!url || !token) return;
+  try {
+    await connect(url);
+    await enter(await request('login', { token }));
+  } catch (e) {
+    state.ws?.close();
+    if (e.code === 'bad_token') { stopLoginRetry(); $('loginConn').hidden = true; $('loginError').textContent = '로그인이 만료되었습니다. 닉네임과 비밀번호로 로그인해 주세요.'; return; }
+    await showLoginConnProblem(url);
+    scheduleLoginRetry();
   }
 }
 
 function logout() {
   state.loggedIn = false;
-  clearTimeout(state.reconnectTimer);
+  stopRetrying();
+  $('banner').hidden = true;
   localStorage.removeItem('sb.token');
   state.ws?.close();
   if (DM_MODE) return window.close();
@@ -247,7 +382,11 @@ async function enter(session) {
   state.users = new Map(users.map((u) => [u.id, u]));
   $('login').hidden = true;
   $('app').hidden = false;
-  $('banner').hidden = true;
+  stopLoginRetry();
+  stopRetrying();
+  setOffline(false);
+  if (state.conn.since) showConnOk(); else $('banner').hidden = true;
+  state.conn = { ...state.conn, attempt: 0, since: null, closeReason: null, nextAt: 0, diag: null };
   $('meNick').textContent = state.me.nick;
   if (!DM_MODE) checkUpdate(session.clientUpdate);
 
@@ -255,7 +394,7 @@ async function enter(session) {
     await openView({ type: 'dm', id: Number(params.get('dm')), nick: params.get('nick') });
   } else {
     renderSidebar();
-    const cur = state.current && state.rooms.has(state.current.id) ? state.current : null;
+    const cur = state.current?.type === 'dm' ? state.current : state.current && state.rooms.has(state.current.id) ? state.current : null;
     if (cur) await openView(cur);
     else if (state.rooms.size) await openView({ type: 'room', id: state.rooms.keys().next().value });
     else showNoRoom();
@@ -292,6 +431,7 @@ function onJson(m) {
       if (!DM_MODE) { renderSidebar(); renderMembers(); }
       return;
     }
+    case 'server.closing': state.conn.closeReason = m.reason; return;
     case 'file.offer': return onFileOffer(m);
     case 'file.go': return m.p2p && window.RTCPeerConnection ? sendFileP2P(m.transferId) : sendFile(m.transferId);
     case 'file.signal': return onFileSignal(m);
@@ -335,12 +475,16 @@ function onMessage(msg) {
   const mine = msg.from.id === state.me.id;
   const view = msg.roomId != null ? { type: 'room', id: msg.roomId } : { type: 'dm', id: peerOf(msg) };
   const visible = state.current && keyOf(state.current) === keyOf(view);
-  if (visible) { appendMessage(msg); scrollToBottom(); }
+  if (visible) {
+    if (state.atLatest) { appendMessage(msg); scrollToBottom(); }
+    else { $('jumpBar').classList.add('news'); $('jumpText').textContent = '새 메시지가 왔습니다. 지난 대화를 보고 있습니다.'; }
+  }
   if (DM_MODE || mine) return;
   if (view.type === 'dm') {
     const preview = msg.text || `[파일] ${msg.file?.name}`;
-    window.api.dmIncoming(view.id, msg.from.nick, preview.slice(0, 100)).then((opened) => {
-      if (!opened) { bump(view); renderSidebar(); }
+    // 1:1 창이 따로 열려 있으면 그 창이 받는다. 아니면 본 창에서 보고 있지 않을 때 알림 + 안 읽음 표시
+    window.api.dmIncoming(view.id, msg.from.nick, preview.slice(0, 100), { shownInMain: visible }).then((r) => {
+      if (!r.window && !visible) { bump(view); renderSidebar(); }
     });
   } else if (!visible) { bump(view); renderSidebar(); }
 }
@@ -354,7 +498,7 @@ async function gotoNotice(n) {
   state.notices = state.notices.filter((x) => x.id !== n.id);
   request('notice.clear', { noticeId: n.id }).catch(() => {});
   renderSidebar();
-  if (n.roomId == null) return openDm(n.from);
+  if (n.roomId == null) return openDm(n.from, { inMain: true });
   if (!state.rooms.has(n.roomId)) return window.api.notify('이동할 수 없습니다', '이미 나간 방의 알림입니다.');
   await openView({ type: 'room', id: n.roomId });
   if (n.msgId) flashMessage(n.msgId);
@@ -395,15 +539,25 @@ function renderSidebar() {
     .sort((a, b) => (b.online - a.online) || a.nick.localeCompare(b.nick, 'ko'));
   $('userList').replaceChildren(...others.map((u) => {
     const n = state.unread.get(`dm:${u.id}`);
-    return el('li', { className: `${u.online ? 'online' : ''} ${n ? 'unread' : ''}`, onclick: () => openDm(u) },
+    const active = state.current?.type === 'dm' && state.current.id === u.id;
+    return el('li', { className: `${u.online ? 'online' : ''} ${n ? 'unread' : ''} ${active ? 'active' : ''}`, title: '1:1 대화', onclick: () => openDm(u) },
       avatar(u, 28), el('span', { className: 'name' }, u.nick), n ? el('span', { className: 'badge' }, String(n)) : null, el('span', { className: `dot ${u.online ? 'on' : ''}`, title: u.online ? '접속 중' : '자리 비움' }));
   }));
 }
 
-function openDm(u) {
+// 1:1 대화 열기: 기본은 본 창 안에서. 설정에서 '새 창으로 열기'를 켰거나 이미 따로 열린 창이 있으면 그 창으로
+async function openDm(u, { inMain = false } = {}) {
   state.unread.delete(`dm:${u.id}`);
-  renderSidebar();
-  window.api.openDm(u.id, u.nick);
+  const nick = u.nick || state.users.get(u.id)?.nick || '';
+  if (DM_MODE) return;
+  if (!inMain && (state.prefs.dmPopup || await window.api.dmWindowOpen(u.id))) { renderSidebar(); return window.api.openDm(u.id, nick); }
+  await openView({ type: 'dm', id: u.id, nick });
+}
+
+// 본 창의 1:1 대화를 닫고 원래 보던 방으로
+async function closeDmView() {
+  const back = state.lastRoom && state.rooms.has(state.lastRoom.id) ? state.lastRoom : state.rooms.size ? { type: 'room', id: [...state.rooms.keys()][0] } : null;
+  if (back) await openView(back); else showNoRoom();
 }
 
 async function answerInvite(inv, accept) {
@@ -417,7 +571,7 @@ async function answerInvite(inv, accept) {
 
 function renderMembers() {
   const room = state.current?.type === 'room' ? state.rooms.get(state.current.id) : null;
-  $('members').hidden = !room;
+  $('members').hidden = !room || !$('searchPanel').hidden; // 검색 중에는 검색 결과가 그 자리를 쓴다
   if (!room) return;
   $('chatSub').textContent = `구성원 ${room.members.length}명`;
   const row = (m) => el('li', { className: `member ${m.online ? 'online' : ''}` },
@@ -444,44 +598,60 @@ function showNoRoom() {
   $('chatTitle').textContent = '방을 선택하세요';
   $('chatSub').textContent = '';
   $('chatIcon').replaceChildren();
-  $('btnInvite').hidden = $('btnLeave').hidden = $('composer').hidden = true;
+  $('btnInvite').hidden = $('btnLeave').hidden = $('composer').hidden = $('btnSearch').hidden = true;
+  $('btnPopout').hidden = $('btnPopin').hidden = $('btnCloseDm').hidden = $('jumpBar').hidden = true;
   $('members').hidden = true;
+  closeSearch();
   $('messages').replaceChildren(el('p', { className: 'empty' }, "참여 중인 방이 없습니다. 왼쪽의 '＋'로 방을 만들거나 '찾기'로 공개 방에 들어가 보세요."));
 }
 
-async function openView(view) {
+// around: 그 메시지 앞뒤를 불러와 보여 준다(검색 결과로 이동)
+async function openView(view, { around = null } = {}) {
+  const same = state.current && keyOf(state.current) === keyOf(view);
   state.current = view;
+  if (view.type === 'room') state.lastRoom = view;
   state.unread.delete(keyOf(view));
   state.fileBoxes.clear();
-  setReply(null);
-  clearPasted(); // 다른 방으로 잘못 보내지 않도록 비운다
+  if (!same) { setReply(null); clearPasted(); } // 다른 방으로 잘못 보내지 않도록 비운다
   const isRoom = view.type === 'room';
   $('chatTitle').textContent = isRoom ? state.rooms.get(view.id)?.name ?? '' : `${view.nick} 님과 1:1 대화`;
   $('chatSub').textContent = '';
   $('chatIcon').replaceChildren(icon(isRoom ? (state.rooms.get(view.id)?.isPublic ? 'hash' : 'lock') : 'user'));
   if (DM_MODE) document.title = `${view.nick} — 1:1 대화`;
   $('btnInvite').hidden = $('btnLeave').hidden = !isRoom;
+  $('btnPopout').hidden = $('btnCloseDm').hidden = isRoom || DM_MODE;
+  $('btnPopin').hidden = !DM_MODE;
+  $('btnSearch').hidden = false;
   $('composer').hidden = false;
   if (!DM_MODE) { renderSidebar(); renderMembers(); }
+  if (!$('searchPanel').hidden) $('scopeHere').textContent = isRoom ? '이 방' : '이 1:1 대화';
   $('messages').replaceChildren();
-  state.oldestId = null;
-  await loadHistory();
-  scrollToBottom();
+  state.oldestId = state.newestId = null;
+  state.atLatest = true;
+  $('jumpBar').classList.remove('news');
+  $('jumpText').textContent = '지난 대화를 보고 있습니다.';
+  if (around != null) await loadAround(around); else await loadHistory();
+  $('jumpBar').hidden = state.atLatest;
+  if (around == null) scrollToBottom();
   Editor.focus();
 }
 
+const viewBody = (view) => (view.type === 'room' ? { roomId: view.id } : { peerId: view.id });
+
 async function loadHistory() {
   const view = state.current;
-  const body = view.type === 'room' ? { roomId: view.id } : { peerId: view.id };
   let res;
-  try { res = await request('history', { ...body, limit: PAGE, before: state.oldestId || undefined }); }
+  try { res = await request('history', { ...viewBody(view), limit: PAGE, before: state.oldestId || undefined }); }
   catch { return; }
   if (state.current !== view) return;
   const box = $('messages');
   box.querySelector('.more')?.remove();
   const before = box.scrollHeight;
   box.prepend(...res.messages.map(buildMessage));
-  if (res.messages.length) state.oldestId = res.messages[0].id;
+  if (res.messages.length) {
+    state.oldestId = res.messages[0].id;
+    if (state.newestId == null) state.newestId = res.messages[res.messages.length - 1].id;
+  }
   if (res.messages.length === PAGE) {
     box.prepend(el('p', { className: 'empty more' }, el('button', { onclick: loadHistory }, '이전 대화 더 보기')));
   }
@@ -489,8 +659,38 @@ async function loadHistory() {
   box.scrollTop += box.scrollHeight - before;
 }
 
+async function loadAround(msgId) {
+  const view = state.current;
+  let res;
+  try { res = await request('history', { ...viewBody(view), limit: PAGE, around: msgId }); }
+  catch { return; }
+  if (state.current !== view) return;
+  const box = $('messages');
+  box.append(...res.messages.map(buildMessage));
+  if (res.messages.length) { state.oldestId = res.messages[0].id; state.newestId = res.messages[res.messages.length - 1].id; }
+  box.prepend(el('p', { className: 'empty more' }, el('button', { onclick: loadHistory }, '이전 대화 더 보기')));
+  state.atLatest = res.latest;
+  fixDays();
+}
+
+// 지난 대화를 보다가 아래로 내려가면 그다음 대화를 이어서 불러온다
+async function loadNewer() {
+  if (state.atLatest || state.loadingNewer || state.newestId == null) return;
+  const view = state.current;
+  state.loadingNewer = true;
+  try {
+    const res = await request('history', { ...viewBody(view), limit: PAGE, after: state.newestId });
+    if (state.current !== view) return;
+    $('messages').append(...res.messages.map(buildMessage));
+    if (res.messages.length) state.newestId = res.messages[res.messages.length - 1].id;
+    state.atLatest = res.latest;
+    fixDays();
+    if (state.atLatest) { $('jumpBar').hidden = true; $('jumpBar').classList.remove('news'); }
+  } catch { /* 연결 끊김 등: 다음에 다시 */ } finally { state.loadingNewer = false; }
+}
+
 const scrollToBottom = () => { $('messages').scrollTop = $('messages').scrollHeight; };
-const appendMessage = (msg) => { $('messages').append(buildMessage(msg)); fixDays(); };
+const appendMessage = (msg) => { $('messages').append(buildMessage(msg)); state.newestId = msg.id; fixDays(); };
 
 // 날짜가 바뀌는 자리에 날짜 구분선을 다시 놓는다
 function fixDays() {
@@ -572,11 +772,16 @@ async function sendText() {
   if (state.pasted.length) await sendPasted(); // 미리보기 중인 이미지가 있으면 함께 보낸다
   const content = Editor.getContent(); // { text } 또는 { rich }
   if (!content || !state.current) return;
+  if (!connected()) return setSendHint('서버와 연결이 끊겨 지금은 보낼 수 없습니다. 쓴 내용은 그대로 남아 있고, 다시 연결되면 보낼 수 있습니다.');
   try {
     await sendMessage(content);
     Editor.clear();
     Editor.focus();
-  } catch (e) { window.api.notify('전송 실패', e.message); }
+    setSendHint('');
+  } catch (e) {
+    if (e.kind === 'conn') setSendHint('보내는 중에 서버와 연결이 끊겼습니다. 쓴 내용은 그대로 남아 있습니다.');
+    else window.api.notify('전송 실패', e.message);
+  }
 }
 
 async function sendMessage(body) {
@@ -637,6 +842,208 @@ async function sendPasted() {
   Editor.focus();
 }
 
+// ---------------- 화면 설정: 글자 크기·글꼴·대화창 배경·1:1 창 ----------------
+// 이 PC에 저장(localStorage)되고, 열려 있는 1:1 창에도 바로 적용된다
+const PREF_DEFAULTS = { fontSize: 14, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false };
+const BG_PRESETS = [
+  { id: 'default', label: '기본' }, { id: 'paper', label: '종이', color: '#f5efe3' }, { id: 'sky', label: '하늘', color: '#e1f0fb' },
+  { id: 'mint', label: '민트', color: '#def3ea' }, { id: 'peach', label: '살구', color: '#fbe7dd' }, { id: 'lavender', label: '보라', color: '#ebe6f8' },
+  { id: 'night', label: '밤하늘', color: '#1d2a3f' }, { id: 'forest', label: '숲', color: '#1d3129' }, { id: 'ink', label: '먹색', color: '#18191c' },
+];
+const COMMON_FONTS = ['맑은 고딕', '나눔고딕', '나눔바른고딕', '나눔스퀘어', '나눔명조', '굴림', '돋움', '바탕', '궁서', 'Pretendard', 'Noto Sans KR', 'Apple SD Gothic Neo', 'D2Coding', 'Segoe UI', 'Arial', 'Georgia', 'Consolas'];
+function loadPrefs() {
+  try { return { ...PREF_DEFAULTS, ...JSON.parse(localStorage.getItem('sb.prefs') || '{}') }; } catch { return { ...PREF_DEFAULTS }; }
+}
+function savePrefs() { localStorage.setItem('sb.prefs', JSON.stringify(state.prefs)); applyPrefs(); }
+
+// 색이 밝은지(글자를 어둡게 써야 하는지)
+function isLight(hex) {
+  const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hex).trim());
+  if (!m) return false;
+  const [r, g, b] = m.slice(1).map((x) => parseInt(x, 16) / 255).map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.35;
+}
+const cssUrl = (u) => `url("${String(u).replace(/["\\\n\r]/g, (c) => encodeURIComponent(c))}")`;
+
+function applyPrefs() {
+  const p = state.prefs;
+  const root = document.documentElement.style;
+  root.setProperty('--chat-font', `${Math.min(26, Math.max(11, Number(p.fontSize) || 14))}px`);
+  if (p.font) root.setProperty('--chat-family', `"${String(p.font).replace(/["\\]/g, '')}", "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", system-ui, sans-serif`);
+  else root.removeProperty('--chat-family');
+  for (const box of [$('messages'), $('pPreview')]) {
+    box.classList.remove('pal-light', 'pal-dark', 'hasBg');
+    box.style.backgroundColor = box.style.backgroundImage = '';
+    if (p.bg === 'image' && p.bgImage) {
+      const chat = getComputedStyle(document.documentElement).getPropertyValue('--chat').trim() || '#272a31';
+      const a = Math.min(90, Math.max(0, Number(p.bgDim) || 0)) / 100;
+      const veil = `color-mix(in srgb, ${chat} ${Math.round(a * 100)}%, transparent)`;
+      box.style.backgroundImage = `linear-gradient(${veil}, ${veil}), ${cssUrl(p.bgImage)}`;
+      box.classList.add('hasBg');
+    } else if (p.bg !== 'default') {
+      const color = p.bg === 'custom' ? p.bgColor : BG_PRESETS.find((b) => b.id === p.bg)?.color;
+      if (color) { box.style.backgroundColor = color; box.classList.add('hasBg', isLight(color) ? 'pal-light' : 'pal-dark'); }
+    }
+  }
+}
+
+async function fillFontList() {
+  const sel = $('pFont');
+  if (sel.dataset.filled) return;
+  sel.dataset.filled = '1';
+  let fonts = [];
+  try { fonts = [...new Set((await window.queryLocalFonts()).map((f) => f.family))]; } catch { /* 글꼴 목록을 못 읽으면 흔한 글꼴만 보여 준다 */ }
+  $('pFontNote').textContent = fonts.length ? `이 PC에 설치된 글꼴 ${fonts.length}개에서 고를 수 있습니다.` : '이 PC에 없는 글꼴을 고르면 기본 글꼴로 보입니다.';
+  const list = fonts.length ? fonts.sort((a, b) => (/[가-힣]/.test(b) - /[가-힣]/.test(a)) || a.localeCompare(b, 'ko')) : COMMON_FONTS;
+  sel.replaceChildren(el('option', { value: '' }, '기본 (맑은 고딕)'), ...list.map((f) => { const o = el('option', { value: f }, f); o.style.fontFamily = `"${f}"`; return o; }), el('option', { value: '__custom' }, '직접 입력…'));
+}
+
+function renderPrefs() {
+  const p = state.prefs;
+  $('pFontSize').value = p.fontSize;
+  $('pFontSizeVal').textContent = `${p.fontSize}px${p.fontSize === PREF_DEFAULTS.fontSize ? ' (기본)' : ''}`;
+  const known = [...$('pFont').options].some((o) => o.value === p.font);
+  $('pFont').value = known ? p.font : '__custom';
+  $('pFontCustomRow').hidden = known;
+  if (!known) $('pFontCustom').value = p.font;
+  $('pBgColor').value = /^#[0-9a-f]{6}$/i.test(p.bgColor) ? p.bgColor : PREF_DEFAULTS.bgColor;
+  $('pBgDimRow').hidden = p.bg !== 'image';
+  $('pBgDim').value = p.bgDim;
+  $('pBgDimVal').textContent = `${p.bgDim}%`;
+  $('pDmPopup').checked = !!p.dmPopup;
+  $('pBgSwatches').replaceChildren(...BG_PRESETS.map((b) => {
+    const btn = el('button', { type: 'button', className: p.bg === b.id ? 'on' : '', title: `배경: ${b.label}`, onclick: () => { state.prefs.bg = b.id; savePrefs(); renderPrefs(); } }, b.label);
+    btn.style.background = b.color || 'var(--chat)';
+    btn.style.color = b.color ? (isLight(b.color) ? '#1d2126' : '#e7e9ec') : 'var(--text)';
+    return btn;
+  }));
+}
+
+async function openPrefs() {
+  await fillFontList();
+  $('pTheme').value = await window.api.getTheme();
+  renderPrefs();
+  $('prefs').hidden = false;
+  $('pFontSize').focus();
+}
+const closePrefs = () => { $('prefs').hidden = true; Editor.focus(); };
+
+function wirePrefs() {
+  $('pFontSize').oninput = () => { state.prefs.fontSize = Number($('pFontSize').value); savePrefs(); renderPrefs(); };
+  $('pFont').onchange = () => {
+    if ($('pFont').value === '__custom') { $('pFontCustomRow').hidden = false; $('pFontCustom').focus(); return; }
+    state.prefs.font = $('pFont').value; savePrefs(); renderPrefs();
+  };
+  $('pFontCustom').oninput = () => { state.prefs.font = $('pFontCustom').value.trim(); savePrefs(); };
+  $('pBgColor').oninput = () => { state.prefs.bg = 'custom'; state.prefs.bgColor = $('pBgColor').value; savePrefs(); renderPrefs(); };
+  $('pBgImage').onclick = async () => {
+    const url = await window.api.pickBackground();
+    if (!url) return;
+    Object.assign(state.prefs, { bg: 'image', bgImage: url });
+    savePrefs(); renderPrefs();
+  };
+  $('pBgDim').oninput = () => { state.prefs.bgDim = Number($('pBgDim').value); savePrefs(); renderPrefs(); };
+  $('pDmPopup').onchange = () => { state.prefs.dmPopup = $('pDmPopup').checked; savePrefs(); };
+  $('pReset').onclick = () => { state.prefs = { ...PREF_DEFAULTS }; savePrefs(); renderPrefs(); };
+  $('prefsForm').onsubmit = (e) => { e.preventDefault(); closePrefs(); };
+  $('prefs').onclick = (e) => { if (e.target === $('prefs')) closePrefs(); };
+  // 다른 창(1:1 창)에서 바꾼 설정도 바로 따라간다
+  window.addEventListener('storage', (e) => { if (e.key === 'sb.prefs') { state.prefs = loadPrefs(); applyPrefs(); } });
+  // 화면 밝기가 바뀌면 사진 배경의 덧칠 색도 바뀐다
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyPrefs);
+}
+
+// ---------------- 도움말 ----------------
+function openHelp(section) {
+  const nav = $('helpNav');
+  if (!nav.childElementCount) {
+    for (const sec of document.querySelectorAll('#helpText section')) {
+      nav.append(el('button', { type: 'button', onclick: () => showHelpSection(sec.id) }, sec.querySelector('h4').textContent));
+    }
+    $('helpText').addEventListener('scroll', () => {
+      const top = $('helpText').getBoundingClientRect().top;
+      const cur = [...document.querySelectorAll('#helpText section')].findLast((x) => x.getBoundingClientRect().top - top < 60) || document.querySelector('#helpText section');
+      markHelpNav(cur.id);
+    });
+  }
+  $('help').hidden = false;
+  showHelpSection(section || 'h-start');
+  $('btnHelpClose').focus();
+}
+function markHelpNav(id) {
+  const secs = [...document.querySelectorAll('#helpText section')];
+  [...$('helpNav').children].forEach((b, i) => b.classList.toggle('on', secs[i].id === id));
+}
+function showHelpSection(id) {
+  const sec = document.getElementById(id);
+  if (!sec) return;
+  $('helpText').scrollTop = sec.offsetTop - $('helpText').offsetTop;
+  markHelpNav(id);
+}
+const closeHelp = () => { $('help').hidden = true; };
+
+// ---------------- 대화 검색 ----------------
+function openSearch() {
+  if (!state.current || $('app').hidden) return;
+  $('searchPanel').hidden = false;
+  $('members').hidden = true;
+  $('scopeHere').textContent = state.current.type === 'room' ? '이 방' : '이 1:1 대화';
+  if (DM_MODE) document.querySelector('#searchForm input[value="all"]').closest('label').hidden = true; // 1:1 창은 그 대화 안에서만
+  $('searchInput').focus();
+  $('searchInput').select();
+  if ($('searchInput').value.trim()) runSearch();
+}
+
+function closeSearch() {
+  if ($('searchPanel').hidden) return;
+  $('searchPanel').hidden = true;
+  if (!DM_MODE && state.current) renderMembers();
+}
+
+let searchTimer = null, searchSeq = 0;
+function scheduleSearch() { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 300); }
+
+async function runSearch() {
+  const q = $('searchInput').value.trim();
+  const seq = ++searchSeq;
+  if (!q) { $('searchResults').replaceChildren(); $('searchInfo').textContent = ''; return; }
+  const all = document.querySelector('#searchForm input[name="scope"]:checked').value === 'all';
+  const body = all ? {} : viewBody(state.current);
+  $('searchInfo').textContent = '찾는 중…';
+  let res;
+  try { res = await request('msg.search', { ...body, q }); }
+  catch (e) { if (seq === searchSeq) $('searchInfo').textContent = e.kind === 'conn' ? '서버와 연결되어 있지 않아 찾을 수 없습니다.' : e.message; return; }
+  if (seq !== searchSeq) return;
+  const words = q.split(/\s+/).filter(Boolean);
+  $('searchInfo').textContent = res.results.length ? `${res.results.length}건${res.more ? ' (최근 100건까지만 표시)' : ''} · 누르면 그 메시지로 이동합니다` : '찾는 말이 들어 있는 메시지가 없습니다.';
+  $('searchResults').replaceChildren(...res.results.map((r) => {
+    const where = r.roomId != null ? `# ${r.roomName ?? '방'}` : `1:1 · ${r.peer?.nick ?? ''}`;
+    const item = el('li', { tabIndex: 0, title: '이 메시지로 이동', onclick: () => jumpTo(r), onkeydown: (e) => { if (e.key === 'Enter') jumpTo(r); } },
+      el('div', { className: 'where' }, el('span', {}, where), el('span', {}, fmtTime(r.ts))),
+      el('div', { className: 'who' }, r.from.nick),
+      el('div', { className: 'snip' }, ...markWords(r.text || `[파일] ${r.file?.name ?? ''}`, words)));
+    return item;
+  }));
+}
+
+// 찾은 낱말을 노랗게(글자로만 넣는다)
+function markWords(text, words) {
+  const re = new RegExp(`(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'giu');
+  return text.split(re).filter(Boolean).map((part) => (words.some((w) => w.toLowerCase() === part.toLowerCase()) ? el('mark', {}, part) : part));
+}
+
+async function jumpTo(r) {
+  let view;
+  if (r.roomId != null) {
+    if (!state.rooms.has(r.roomId) && !DM_MODE) return window.api.notify('이동할 수 없습니다', '이미 나간 방의 메시지입니다.');
+    view = { type: 'room', id: r.roomId };
+  } else {
+    view = { type: 'dm', id: r.peer.id, nick: r.peer.nick };
+  }
+  await openView(view, { around: r.id });
+  flashMessage(r.id);
+}
+
 // ---------------- 파일: 표시 ----------------
 async function renderFile(msg, box, allowAuto) {
   const f = msg.file;
@@ -650,7 +1057,8 @@ async function renderFile(msg, box, allowAuto) {
     const open = () => window.api.openFile(f.fileId);
     box.replaceChildren(label);
     if (isImage) box.append(el('img', { src: local.url, alt: f.name, title: '눌러서 열기', onclick: open, onload: keepBottom }));
-    box.append(el('div', { className: 'row' }, el('button', { onclick: open }, '열기'), el('button', { onclick: () => window.api.showFile(f.fileId) }, '폴더 보기')));
+    box.append(el('div', { className: 'row' }, el('button', { onclick: open }, '열기'), el('button', { onclick: () => window.api.showFile(f.fileId) }, '폴더 보기'),
+      mine ? null : el('button', { title: '보낸 사람 PC에서 한 번 더 받습니다(새 이름으로 저장)', onclick: () => download(msg, box) }, '다시 받기')));
     return;
   }
   if (mine) {
@@ -977,6 +1385,40 @@ function wire() {
   $('btnLeave').onclick = leaveRoom;
   $('btnReplyCancel').onclick = () => setReply(null);
   $('btnNoticeClear').onclick = clearNotices;
+  // 1:1 대화: 본 창 ↔ 새 창
+  $('btnPopout').onclick = async () => { const v = state.current; if (v?.type !== 'dm') return; await window.api.openDm(v.id, v.nick); closeDmView(); };
+  $('btnCloseDm').onclick = closeDmView;
+  $('btnPopin').onclick = () => { const v = state.current; if (v?.type === 'dm') window.api.dmToMain(v.id, v.nick); };
+  // 검색
+  $('btnSearch').onclick = () => ($('searchPanel').hidden ? openSearch() : closeSearch());
+  $('btnSearchClose').onclick = closeSearch;
+  $('searchInput').oninput = scheduleSearch;
+  $('searchForm').onsubmit = (e) => { e.preventDefault(); runSearch(); };
+  for (const r of document.querySelectorAll('#searchForm input[name="scope"]')) r.onchange = runSearch;
+  $('btnJumpLatest').onclick = () => openView(state.current);
+  $('messages').addEventListener('scroll', () => { const b = $('messages'); if (!state.atLatest && b.scrollHeight - b.scrollTop - b.clientHeight < 80) loadNewer(); });
+  // 화면 설정 · 도움말
+  $('btnPrefs').onclick = openPrefs;
+  $('btnHelp').onclick = () => openHelp();
+  $('btnLoginHelp').onclick = () => openHelp('h-offline');
+  $('btnBannerHelp').onclick = () => openHelp('h-offline');
+  $('btnHelpClose').onclick = closeHelp;
+  $('help').onclick = (e) => { if (e.target === $('help')) closeHelp(); };
+  wirePrefs();
+  // 서버 연결
+  $('btnRetry').onclick = () => { stopRetrying(); reconnect(); };
+  window.addEventListener('online', () => { if (state.loggedIn && !connected()) { stopRetrying(); reconnect(); } });
+  window.addEventListener('offline', () => { if (state.loggedIn && !connected()) showConnProblem(); });
+  $('fUrl').addEventListener('input', stopLoginRetry); // 주소를 고치기 시작하면 자동 재시도를 멈춘다
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'F1') { e.preventDefault(); openHelp(); return; }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f' && state.current && !$('app').hidden) { e.preventDefault(); openSearch(); return; }
+    if (e.key === 'Escape') {
+      if (!$('help').hidden) return closeHelp();
+      if (!$('prefs').hidden) return closePrefs();
+      if (!$('searchPanel').hidden && !state.pasted.length) return closeSearch();
+    }
+  });
   $('btnServer').onclick = $('btnBannerServer').onclick = askServer;
   $('btnUpdate').onclick = doUpdate;
   $('btnUpdateLater').onclick = () => { state.updateDismissed = state.update?.version; $('updateBar').hidden = true; }; // 다음에 프로그램을 켜면 다시 안내
@@ -990,6 +1432,8 @@ function wire() {
   // 저장된 로그인이 있으면 비밀번호 없이 (바뀐) 주소로 다시 연결
   $('btnResume').onclick = async () => {
     $('loginError').textContent = '';
+    $('loginConn').hidden = true;
+    stopLoginRetry();
     try {
       const url = normalizeUrl($('fUrl').value);
       await connect(url);
@@ -998,7 +1442,8 @@ function wire() {
       await enter(session);
     } catch (e) {
       state.ws?.close();
-      $('loginError').textContent = e.code === 'bad_token' ? '저장된 로그인이 이 서버에서는 통하지 않습니다. 닉네임과 비밀번호로 로그인해 주세요.' : e.message;
+      if (e.kind === 'conn') await showLoginConnProblem(normalizeUrlSafe($('fUrl').value));
+      else $('loginError').textContent = e.code === 'bad_token' ? '저장된 로그인이 이 서버에서는 통하지 않습니다. 닉네임과 비밀번호로 로그인해 주세요.' : e.message;
     }
   };
   // 주 창에서 서버 주소를 바꾸면 1:1 창도 새 주소로 다시 붙는다
@@ -1012,12 +1457,13 @@ function wire() {
     addPasted(images);
   });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && state.pasted.length) { clearPasted(); Editor.focus(); } });
-  // 화면 밝기: 시스템 설정 따르기 → 밝게 → 어둡게 순으로 바뀐다
-  const THEMES = { system: '시스템', light: '밝게', dark: '어둡게' };
-  const showTheme = (t) => { $('btnTheme').textContent = THEMES[t] || THEMES.system; };
-  window.api.getTheme().then(showTheme);
-  $('btnTheme').onclick = async () => { const order = Object.keys(THEMES); showTheme(await window.api.setTheme(order[(order.indexOf(await window.api.getTheme()) + 1) % order.length])); };
-  if (!DM_MODE) window.api.onGoto(({ noticeId }) => { const n = state.notices.find((x) => x.id === noticeId); if (n) gotoNotice(n); });
+  // 화면 밝기(시스템 설정 따르기 / 밝게 / 어둡게): 화면 설정 창에서 고른다
+  $('pTheme').onchange = async () => { $('pTheme').value = await window.api.setTheme($('pTheme').value); };
+  if (!DM_MODE) window.api.onGoto((target) => {
+    if (target.dm) return openDm({ id: target.dm, nick: target.nick }, { inMain: true }); // 1:1 알림을 눌렀거나 1:1 창을 본 창으로 합침
+    const n = state.notices.find((x) => x.id === target.noticeId);
+    if (n) gotoNotice(n);
+  });
   $('modalCancel').onclick = closeModal;
   $('btnAttach').onclick = async () => sendFiles(await window.api.pickFiles());
   $('composer').onsubmit = (e) => { e.preventDefault(); sendText(); };
@@ -1042,6 +1488,8 @@ function wire() {
 
 async function start() {
   state.app = await window.api.appInfo();
+  state.prefs = loadPrefs();
+  applyPrefs();
   wire();
   if (DM_MODE) document.body.classList.add('dm');
   const url = localStorage.getItem('sb.url');
@@ -1055,7 +1503,7 @@ async function start() {
     } catch (e) {
       state.ws?.close();
       if (DM_MODE) return window.close();
-      if (e.code !== 'bad_token') { $('loginError').textContent = `${e.message} 서버 주소가 바뀌었다면 주소를 고친 뒤 아래 '다시 연결'을 눌러 주세요.`; $('btnResume').hidden = false; }
+      if (e.code !== 'bad_token') { await showLoginConnProblem(url); $('btnResume').hidden = false; scheduleLoginRetry(); }
     }
   }
   $('login').hidden = false;

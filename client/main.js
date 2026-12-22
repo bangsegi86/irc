@@ -1,11 +1,13 @@
 // 사랑방 클라이언트 메인 프로세스: 창·트레이·알림 팝업 관리, 파일 읽기/쓰기
-const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeImage, screen, clipboard, nativeTheme } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeImage, screen, clipboard, nativeTheme, session } = require('electron');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { randomUUID, createHash } = require('node:crypto');
 const { spawn } = require('node:child_process');
+const net = require('node:net');
+const http = require('node:http');
 const APP_VERSION = require('./package.json').version;
 
 // P2P 직접 전송이 같은 공유기 안에서도 잘 연결되도록 내부 IP 숨김(mDNS)을 끈다
@@ -157,6 +159,9 @@ function setup() {
   nativeTheme.themeSource = loadTheme();
   app.setAppUserModelId('kr.sarangbang.client');
   createTray();
+  // 화면 설정의 글꼴 목록(이 PC에 설치된 글꼴)을 묻지 않고 읽을 수 있게 한다(나머지 권한은 기본 그대로)
+  session.defaultSession.setPermissionCheckHandler(() => true);
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(true));
   mainWindow = createWindow({}, { title: APP_TITLE });
   mainWindow.on('page-title-updated', (e) => { if (PROFILE) e.preventDefault(); }); // 어느 창인지 구분되게 제목 유지
 
@@ -173,14 +178,66 @@ function setup() {
   ipcMain.handle('badge:set', (_e, count) => { alertCount = Math.max(0, Number(count) || 0); refreshBadge(); return alertCount; });
   ipcMain.handle('dm:open', (_e, peerId, nick) => openDm(Number(peerId), String(nick)));
 
-  // 1:1 메시지가 왔을 때: 그 창을 보고 있지 않으면 팝업. 1:1 창이 열려 있는지 돌려준다.
-  ipcMain.handle('dm:incoming', (_e, peerId, nick, preview) => {
+  // 1:1 메시지가 왔을 때: 따로 열린 1:1 창이 있으면 그 창이 받고, 없으면 본 창이 받는다.
+  // 받는 창을 지금 보고 있지 않으면 알림 팝업. { window: 따로 열린 창이 있는지 }
+  ipcMain.handle('dm:incoming', (_e, peerId, nick, preview, opts = {}) => {
     const win = dmWindows.get(Number(peerId));
-    if (!isActive(win)) {
+    const watching = win ? isActive(win) : !!opts.shownInMain && isActive(mainWindow);
+    if (!watching) {
       showToast(`${nick} 님의 1:1 메시지`, preview, { dm: Number(peerId), nick: String(nick) });
-      win?.flashFrame(true);
+      (win || mainWindow)?.flashFrame(true);
     }
-    return !!win;
+    return { window: !!win };
+  });
+  ipcMain.handle('dm:windowOpen', (_e, peerId) => dmWindows.has(Number(peerId)));
+  // 1:1 창의 '본 창으로': 그 창을 닫고 본 창에서 같은 대화를 연다
+  ipcMain.handle('dm:toMain', (e, peerId, nick) => {
+    showMain();
+    mainWindow?.webContents.send('goto', { dm: Number(peerId), nick: String(nick) });
+    BrowserWindow.fromWebContents(e.sender)?.close();
+  });
+
+  // 서버에 연결되지 않을 때 이유 알아보기: 서버 PC가 응답하는지(TCP), 응답하면 사랑방 서버인지(HTTP)
+  ipcMain.handle('net:diagnose', async (_e, url) => {
+    let u;
+    try { u = new URL(String(url)); } catch { return { kind: 'bad-url' }; }
+    const host = u.hostname.replace(/^\[|\]$/g, ''), port = Number(u.port) || 7070;
+    const tcp = await new Promise((resolve) => {
+      const sock = net.connect({ host, port });
+      const done = (r) => { sock.destroy(); resolve(r); };
+      sock.setTimeout(4000, () => done('ETIMEDOUT'));
+      sock.once('connect', () => done('open'));
+      sock.once('error', (err) => done(err.code || 'ERROR'));
+    });
+    if (tcp === 'open') {
+      const body = await new Promise((resolve) => {
+        const req = http.get({ host, port, path: '/', timeout: 3000 }, (res) => {
+          let d = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => { if (d.length < 2000) d += c; });
+          res.on('end', () => resolve(d));
+        });
+        req.on('timeout', () => { req.destroy(); resolve(''); });
+        req.on('error', () => resolve(''));
+      });
+      return { kind: body.includes('사랑방 서버') ? 'ok' : 'other' };
+    }
+    if (tcp === 'ECONNREFUSED') return { kind: 'refused' };
+    if (tcp === 'ENOTFOUND' || tcp === 'EAI_AGAIN') return { kind: 'notfound', code: tcp };
+    if (tcp === 'ENETUNREACH' || tcp === 'ENETDOWN') return { kind: 'nonet', code: tcp };
+    return { kind: 'unreachable', code: tcp };
+  });
+
+  // 대화창 배경 사진: 고른 사진을 프로그램 설정 폴더에 복사해 두고 그 주소를 돌려준다
+  ipcMain.handle('bg:pick', async (e) => {
+    const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), { title: '대화창 배경 사진 고르기', properties: ['openFile'], filters: [{ name: '사진', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] }] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const dir = path.join(app.getPath('userData'), 'backgrounds');
+    await fsp.rm(dir, { recursive: true, force: true }); // 예전 배경은 지운다
+    await fsp.mkdir(dir, { recursive: true });
+    const target = path.join(dir, `background-${Date.now()}${path.extname(r.filePaths[0]).toLowerCase()}`);
+    await fsp.copyFile(r.filePaths[0], target);
+    return pathToFileURL(target).href;
   });
 
   // opts.onlyIfAway: 주 창을 보고 있지 않을 때(트레이·최소화·다른 프로그램 사용 중)만 팝업
@@ -196,9 +253,9 @@ function setup() {
     const win = BrowserWindow.fromWebContents(e.sender);
     const target = win?.toastTarget;
     win?.destroy();
-    if (target?.dm) return openDm(target.dm, target.nick);
+    if (target?.dm && dmWindows.has(target.dm)) return openDm(target.dm, target.nick); // 따로 열린 1:1 창이 있으면 그 창으로
     showMain();
-    if (target?.noticeId != null) mainWindow?.webContents.send('goto', target);
+    if (target?.noticeId != null || target?.dm) mainWindow?.webContents.send('goto', target);
   });
 
   ipcMain.handle('file:pick', async (e) => {

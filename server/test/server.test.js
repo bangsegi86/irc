@@ -350,3 +350,46 @@ test('클라이언트 업데이트: 등록된 설치 파일을 로그인한 사�
   a.ws.close(); b.ws.close();
   await srv.close();
 });
+
+test('대화 검색과 검색 결과 주변 불러오기: 볼 수 있는 대화만 찾고, 찾은 말은 기록에 남지 않는다', async () => {
+  const a = await user('검색자'), b = await user('검색상대'), c = await user('남의방');
+  const { room } = await a.req('room.create', { name: '검색방', isPublic: false });
+  const other = (await c.req('room.create', { name: '남의검색방', isPublic: false })).room;
+  const ids = [];
+  for (let i = 1; i <= 30; i++) ids.push((await a.req('msg.send', { roomId: room.id, text: i === 15 ? '회의는 금요일 3시_특별' : `일반 메시지 ${i}` })).msg.id);
+  await a.req('msg.send', { roomId: room.id, file: { fileId: 'x', name: '금요일_회의록.xlsx', size: 10 } });
+  await a.req('msg.send', { toUserId: b.me.id, text: '금요일에 따로 봐요' });
+  await c.req('msg.send', { roomId: other.id, text: '금요일 비밀' });
+
+  const inRoom = await a.req('msg.search', { roomId: room.id, q: '금요일' });
+  assert.deepEqual(inRoom.results.map((r) => r.text || r.file.name), ['', '회의는 금요일 3시_특별'].map((t, i) => (i === 0 ? '금요일_회의록.xlsx' : t)));
+  assert.equal(inRoom.results[1].roomName, '검색방');
+  assert.equal((await a.req('msg.search', { roomId: room.id, q: '3시_특' })).results.length, 1, '밑줄(_)도 글자 그대로 찾아야 함');
+  assert.equal((await a.req('msg.search', { roomId: room.id, q: '금요일 회의' })).results.length, 2, '여러 낱말은 모두 들어 있는 것만');
+  assert.equal((await a.req('msg.search', { roomId: room.id, q: '%' })).results.length, 0, '% 는 글자 그대로');
+  const all = await a.req('msg.search', { q: '금요일' });
+  assert.equal(all.results.length, 3, '내 방 2건 + 1:1 1건, 남의 방은 제외');
+  assert.equal(all.results.find((r) => r.dm).peer.nick, '검색상대');
+  assert.equal((await b.req('msg.search', { q: '금요일' })).results.length, 1, '상대도 1:1 대화는 찾을 수 있음');
+  await assert.rejects(c.req('msg.search', { roomId: room.id, q: '금요일' }), { code: 'not_member' });
+  await assert.rejects(a.req('msg.search', { q: '   ' }), { code: 'empty' });
+
+  const around = await a.req('history', { roomId: room.id, around: ids[14], limit: 10 });
+  assert.deepEqual(around.messages.map((m) => m.id), ids.slice(9, 20));
+  assert.equal(around.latest, false);
+  const after = await a.req('history', { roomId: room.id, after: ids[19], limit: 50 });
+  assert.equal(after.messages[0].id, ids[20]);
+  assert.equal(after.latest, true);
+  assert.equal((await a.req('history', { roomId: room.id })).latest, true);
+  await Promise.all([a.close(), b.close(), c.close()]);
+});
+
+test('서버를 끌 때 접속자에게 이유를 알린다', async () => {
+  const srv = startServer({ port: 0, host: '127.0.0.1' });
+  await srv.ready;
+  const ws = new WebSocket(`ws://127.0.0.1:${srv.port}`);
+  await new Promise((r) => ws.once('open', r));
+  const got = new Promise((r) => ws.on('message', (d) => { const m = JSON.parse(d.toString()); if (m.t === 'server.closing') r(m); }));
+  await srv.close({ reason: 'restart' });
+  assert.equal((await got).reason, 'restart');
+});
