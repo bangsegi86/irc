@@ -4,7 +4,8 @@ import readline from 'node:readline';
 import { startServer } from '../src/server.js';
 
 const files = process.env.FILE_DIR ? { dir: process.env.FILE_DIR, maxMB: Number(process.env.FILE_MB) || 10, days: 2 } : {};
-const server = startServer({ port: Number(process.env.PORT || 7192), host: '127.0.0.1', log: { enabled: false }, files });
+let offset = 0; // {cmd:'clock', offset}: 서버 시계를 옮겨 '예전에 보낸 메시지'를 만든다
+const server = startServer({ port: Number(process.env.PORT || 7192), host: '127.0.0.1', log: { enabled: false }, files, clock: () => Date.now() + offset });
 const byNick = (nick) => server.admin.users().find((u) => u.nick === nick);
 readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   let out;
@@ -16,6 +17,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     else if (c.cmd === 'suspend') out = a.setSuspended(byNick(c.nick).id, c.on);
     else if (c.cmd === 'logout') out = a.logout(byNick(c.nick).id);
     else if (c.cmd === 'deleteRoom') out = a.deleteRoom(a.rooms().find((r) => r.name === c.name).id);
+    else if (c.cmd === 'clock') offset = c.offset;
     else throw new Error('unknown');
     out = { ok: true, result: out ?? null };
   } catch (e) { out = { ok: false, error: e.message }; }
