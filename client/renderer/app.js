@@ -821,7 +821,8 @@ function gatherAlbums() {
     bar.hidden = !many;
     if (many && bar.dataset.count !== String(boxes.length)) {
       bar.dataset.count = boxes.length;
-      bar.replaceChildren(el('span', {}, `사진 ${boxes.length}장`), el('button', { type: 'button', onclick: () => saveBoxes([...grid.children]) }, icon('again', 15), '모두 다운로드'));
+      bar.replaceChildren(el('span', {}, `사진 ${boxes.length}장`), el('button', { type: 'button', onclick: () => saveBoxes([...grid.children]) }, icon('again', 15), '모두 다운로드'), el('span', { className: 'previewLeft', hidden: true }));
+      showPreviewLeft();
     }
   }
 }
@@ -842,6 +843,10 @@ async function saveBoxes(boxes) {
 async function savePhotos(msgs, waiting = 0) {
   const r = msgs.length ? await window.api.savePhotos(msgs.map((m) => ({ fileId: m.file.fileId, name: m.file.name }))) : { saved: 0, already: 0, failed: 0 };
   const done = r.saved + r.already;
+  // 저장한 사진은 이제 24시간 제한이 없다: 남은 시간 표시를 없앤다
+  for (const p of view.list) if (r.saved && msgs.some((m) => m.id === p.msg.id)) p.expires = null;
+  for (const m of msgs) { const b = state.fileBoxes.get(m.id); if (b?.photo?.expires) await renderFile(m, b, false); }
+  showPreviewLeft();
   const parts = [];
   if (r.saved) parts.push(done === 1 ? `저장했습니다: ${r.name}` : `사진 ${r.saved}장을 저장했습니다`);
   if (r.already) parts.push(done === 1 ? '이미 저장한 사진입니다' : `${r.already}장은 이미 저장되어 있습니다`);
@@ -1246,15 +1251,17 @@ async function renderFile(msg, box, allowAuto) {
       el('div', { className: 'fmeta' }, el('small', {}, fmtSize(f.size)), tag, status)),
     buttons.length ? el('div', { className: 'row' }, ...buttons) : null);
   const iconButton = (name, label, title, onclick) => el('button', { className: 'fIcon', ariaLabel: label, title, onclick }, icon(name, 17));
+  box.title = '';
   const photo = !!(local && isImage && !msg.noPreview);
   box.classList.toggle('photo', photo);
-  box.photo = photo ? { msg, url: local.url } : null;
+  box.photo = photo ? { msg, url: local.url, expires: local.expires } : null;
   // 사진: 대화창에는 작은 사진만. 이름·저장 등은 눌러서 뜨는 미리보기에 있다
   if (photo) {
     const thumb = el('button', { type: 'button', className: 'photoBtn', ariaLabel: `사진 크게 보기: ${f.name}`, title: `${f.name} · ${fmtSize(f.size)}`, onclick: () => openViewer(box) },
       el('img', { src: local.url, alt: f.name, onload: keepBottom, onerror: () => { msg.noPreview = true; renderFile(msg, box, false); } })); // 못 여는 형식은 일반 파일 카드로
     const save = el('button', { type: 'button', className: 'photoSave', ariaLabel: `다운로드: ${f.name}`, title: '다운로드', onclick: () => savePhotos([msg]) }, icon('again', 15));
-    box.replaceChildren(thumb, save, ...(tag && !storedValid(f) ? [tag] : []));
+    box.replaceChildren(el('div', { className: 'photoWrap' }, thumb, save), el('div', { className: 'previewLeft', hidden: true }), ...(tag && !storedValid(f) ? [tag] : []));
+    showPreviewLeft();
     if (state.saveAfter.delete(msg.id)) savePhotos([msg]); // '모두 다운로드'를 눌렀을 때 받는 중이던 사진
     return;
   }
@@ -1275,12 +1282,54 @@ async function renderFile(msg, box, allowAuto) {
     return;
   }
   const ready = storedValid(f) || senderOnline;
+  const ended = isImage && f.size <= AUTO_IMAGE_MAX && !mine && previewEnds(msg) <= Date.now();
+  box.title = ended ? `${f.name} · 미리보기 24시간이 지났습니다.` : '';
+  if (ended) status.textContent = '미리보기 24시간 지남';
   if (!ready) {
     status.textContent = '보낸 사람이 접속하면 받을 수 있음';
     if (f.stored) status.title = `서버 보관 기간(${fmtExpiry(f.stored.expires)})이 끝났습니다.`;
   }
   box.replaceChildren(line(el('button', { className: ready ? 'get' : '', onclick: () => download(msg, box) }, '받기')));
-  if (allowAuto && isImage && f.size <= AUTO_IMAGE_MAX && !mine && (storedValid(f) || senderOnline)) download(msg, box, true);
+  if (allowAuto && isImage && f.size <= AUTO_IMAGE_MAX && !mine && !ended && (storedValid(f) || senderOnline)) download(msg, box, true);
+}
+
+// ---------------- 사진 미리보기 시간: 보낸 때부터 24시간 ----------------
+// 저장하지 않은 사진만 해당한다. 다운로드한 사진과 내가 보낸 사진은 이 PC에 파일이 있으므로 계속 보인다.
+const PREVIEW_MS = 24 * 60 * 60 * 1000;
+const previewEnds = (msg) => Math.min(msg.ts, Date.now()) + PREVIEW_MS;
+function fmtLeft(ms) {
+  const min = Math.floor(ms / 60000), h = Math.floor(min / 60);
+  if (min < 1) return '1분 미만';
+  return h ? `${h}시간${min % 60 ? ` ${min % 60}분` : ''}` : `${min}분`;
+}
+function putLeft(node, expires, text = '24시간만 미리보기 가능') {
+  node.hidden = !expires;
+  if (!expires) return;
+  const left = expires - Date.now();
+  node.replaceChildren(`${text} · `, el('b', {}, `${fmtLeft(left)} 남음`));
+  node.classList.toggle('soon', left < 60 * 60 * 1000);
+  node.title = '시간이 지나면 이 PC에서 지워집니다. 다운로드하면 계속 볼 수 있습니다.';
+}
+function showPreviewLeft() {
+  for (const box of document.querySelectorAll('#messages .file.photo')) {
+    const n = box.querySelector('.previewLeft');
+    if (n) putLeft(n, box.photo?.expires);
+  }
+  for (const bar of document.querySelectorAll('#messages .albumBar:not([hidden])')) {
+    const boxes = [...bar.previousElementSibling.children], ends = boxes.map((b) => b.photo?.expires).filter(Boolean);
+    const n = bar.querySelector('.previewLeft');
+    putLeft(n, ends.length ? Math.min(...ends) : 0);
+    if (!ends.length && boxes.some((b) => b.title)) { n.hidden = false; n.classList.remove('soon'); n.textContent = '미리보기 24시간이 지났습니다'; }
+  }
+  if (!$('viewer').hidden) putLeft($('viewerLeft'), view.list[view.at].expires, '24시간만 미리보기 가능 (다운로드하면 계속 볼 수 있음)');
+}
+function tickPreviews() {
+  const over = [...document.querySelectorAll('#messages .file.photo')].filter((b) => b.photo?.expires && b.photo.expires <= Date.now());
+  if (over.length) {
+    if (view.list.some((p) => p.expires && p.expires <= Date.now())) { closeViewer(); showSaved('미리보기 24시간이 지나 사진을 닫았습니다', false); }
+    Promise.all(over.map((b) => renderFile(b.photo.msg, b, false))).then(showPreviewLeft);
+  }
+  showPreviewLeft();
 }
 
 // ---------------- 사진 미리보기(확대·축소·이동·다운로드) ----------------
@@ -1312,6 +1361,7 @@ function showPhoto() {
   $('viewerMeta').textContent = [...(view.list.length > 1 ? [`${view.at + 1} / ${view.list.length}`] : []), msg.from.nick, fmtTime(msg.ts), fmtSize(f.size)].join(' · ');
   $('vPrev').hidden = view.at === 0;
   $('vNext').hidden = view.at === view.list.length - 1;
+  putLeft($('viewerLeft'), view.list[view.at].expires, '24시간만 미리보기 가능 (다운로드하면 계속 볼 수 있음)');
   [...$('viewerStrip').children].forEach((b, i) => { b.classList.toggle('on', i === view.at); b.ariaCurrent = i === view.at ? 'true' : null; if (i === view.at) b.scrollIntoView({ inline: 'center', block: 'nearest' }); });
   img.alt = f.name;
   img.style.visibility = 'hidden';
@@ -1351,6 +1401,7 @@ function toggleActual(cx = 0, cy = 0) {
 async function savePhotoAs() {
   const { msg } = view.list[view.at];
   const r = await window.api.saveCopy(msg.file.fileId, msg.file.name);
+  if (r?.ok) { view.list[view.at].expires = null; const b = state.fileBoxes.get(msg.id); if (b?.photo?.expires) await renderFile(msg, b, false); showPreviewLeft(); }
   if (r) showSaved(r.ok ? `저장했습니다: ${r.name}` : r.message, r.ok, !r.ok); // null = 취소
 }
 function initViewer() {
@@ -1437,7 +1488,7 @@ async function downloadStored(msg, box, quiet, cache = quiet) {
   showProgress(box, 0);
   setStatus(box, '서버에서 받는 중…');
   try {
-    unwrap(await window.api.fetchStored({ ...auth(), msgId: msg.id, fileId: msg.file.fileId, name: msg.file.name, size: msg.file.size, cache: !!cache }));
+    unwrap(await window.api.fetchStored({ ...auth(), msgId: msg.id, fileId: msg.file.fileId, name: msg.file.name, size: msg.file.size, previewEnds: cache ? previewEnds(msg) : 0 }));
     state.stats.stored++;
     return true;
   } catch (e) {
@@ -1470,6 +1521,7 @@ function showProgress(box, pct) {
 }
 
 function setStatus(box, text, bad) {
+  if (bad && box.closest('.album.many')) showSaved(text, false, true); // 묶음 칸에는 글을 넣을 자리가 없다
   const s = box.querySelector('.status');
   if (s) { s.textContent = text; s.classList.toggle('bad', !!bad); }
 }
@@ -1483,7 +1535,7 @@ async function download(msg, box, quiet) {
   if (storedValid(msg.file) && !senderOnline && await downloadStored(msg, box, quiet)) return;
   showProgress(box, 0);
   setStatus(box, '보낸 사람 PC에 요청하는 중…');
-  const handle = await window.api.saveStart(msg.file.name, !!quiet);
+  const handle = await window.api.saveStart(msg.file.name, quiet ? previewEnds(msg) : 0);
   try {
     const { transferId } = await request('file.request', { msgId: msg.id, p2p: !!window.RTCPeerConnection });
     state.incoming.set(transferId, { msg, handle, cache: !!quiet, received: 0, chain: Promise.resolve(), sig: Promise.resolve(), pc: null, direct: false });
@@ -1790,6 +1842,7 @@ function wire() {
   $('btnHelp').onclick = () => openHelp();
   $('btnLoginHelp').onclick = () => openHelp('h-offline');
   initViewer();
+  setInterval(tickPreviews, 5000);
   $('btnForgot').onclick = forgotPassword;
   window.api.onUploadProgress(({ msgId, sent, total }) => {
     const up = state.uploads.get(msgId);

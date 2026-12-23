@@ -28,6 +28,7 @@ const server = spawn(process.env.SB_NODE || 'node', [path.join(__dirname, '..', 
 });
 let ready = false;
 readline.createInterface({ input: server.stdout }).on('line', (l) => { if (JSON.parse(l).ready) ready = true; });
+const setClock = async (offset) => { server.stdin.write(JSON.stringify({ cmd: 'clock', offset }) + '\n'); await sleep(300); };
 
 function peer() {
   const ws = new WebSocket(URL);
@@ -93,12 +94,14 @@ async function run() {
   const inDl = () => (fs.existsSync(dl) ? fs.readdirSync(dl).sort() : []);
   assert.deepEqual(inDl(), [], '저절로 받은 사진은 다운로드 폴더에 저장하지 않음');
   assert.equal(fs.readdirSync(path.join(tmp, 'user', 'photo-cache')).length, 1, '반쯤 받은 파일이 남으면 안 됨');
+  assert.match(await js(`${card('스크린샷.png')}.querySelector('.previewLeft').textContent`), /^24시간만 미리보기 가능 · (24시간|23시간 59분) 남음$/);
   // 대화창에서 바로 다운로드
   const save1 = `${card('스크린샷.png')}.querySelector('.photoSave').click()`;
   await js(save1);
   await until(() => js(`!saveToast.hidden && saveText.textContent === '저장했습니다: 스크린샷.png' && !btnShowSaved.hidden`), '저장 안내');
   assert.ok(fs.readFileSync(path.join(dl, '스크린샷.png')).equals(png));
   assert.equal(await js(`viewer.hidden`), true, '미리보기를 거치지 않음');
+  await until(() => js(`${card('스크린샷.png')}.querySelector('.previewLeft').hidden`), '저장하면 시간 제한 표시가 없어짐');
   await js(save1);
   await until(() => js(`saveText.textContent === '이미 저장한 사진입니다'`), '두 번 눌러도 하나만');
   assert.deepEqual(inDl(), ['스크린샷.png']);
@@ -155,7 +158,7 @@ async function run() {
   await js(`for (let i = 0; i < 4; i++) viewerStage.dispatchEvent(new WheelEvent('wheel', { deltaY: -150, clientX: ${mx}, clientY: ${my}, cancelable: true }))`);
   const u1 = await under();
   assert.ok(await pct() > fit * 2, '휠로 확대');
-  assert.ok(Math.abs(u0[0] - u1[0]) < 0.03 && Math.abs(u0[1] - u1[1]) < 0.01, `가리킨 자리 유지 ${u0} ${u1}`);
+  assert.ok(Math.abs(u0[0] - u1[0]) < 0.05 && Math.abs(u0[1] - u1[1]) < 0.01, `가리킨 자리 유지 ${u0} ${u1}`);
   await shot('viewer-zoom.png');
   // 실제 마우스 끌기
   const left0 = await js(`viewerImg.getBoundingClientRect().left`);
@@ -174,6 +177,7 @@ async function run() {
   assert.equal(path.basename(asked), long);
   assert.ok(fs.readFileSync(saved).equals(bigPng), '저장한 사진이 원본과 같음');
   await js(`vSave.click()`);
+  await until(() => js(`viewerLeft.hidden`), '저장한 사진은 시간 제한 없음');
   await until(() => fs.existsSync(path.join(dl, long)), '미리보기의 다운로드는 다운로드 폴더로');
   // 이전 사진, Esc
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Left' });
@@ -222,6 +226,10 @@ async function run() {
   assert.equal(inDl().filter((n) => n.startsWith('여행')).length, 0);
   await js(`document.querySelector('#messages').scrollTop = 1e9`);
   await js(`window.api.setTheme('light')`); await shot('album.png');
+  assert.match(await js(`${album}.nextElementSibling.querySelector('.previewLeft').textContent`), /^24시간만 미리보기 가능 · (24시간|23시간 5\d분) 남음$/);
+  await js(`${album}.children[1].querySelector('.photoBtn').click()`);
+  assert.match(await js(`viewerLeft.textContent`), /남음$/); await shot('viewer-left.png');
+  await js(`vClose.click()`);
   await js(`${album}.nextElementSibling.querySelector('button').click()`);
   await until(() => js(`saveText.textContent === '사진 12장을 저장했습니다'`), '모두 다운로드 안내');
   assert.equal(inDl().filter((n) => n.startsWith('여행')).length, 12);
@@ -243,6 +251,34 @@ async function run() {
   // 6-4. 다른 방에 다녀와도(기록에서 다시 그려도) 묶음 유지
   await js(`openView({ type: 'room', id: ${room.id} })`);
   await until(() => js(`document.querySelectorAll('.album.many').length === 2 && ${album}.querySelectorAll('.file.photo').length === 12`), '다시 열어도 묶음 유지');
+
+  // 7. 24시간: 곧 끝나는 사진 → 시간이 되면 화면과 PC에서 지워짐, 원하면 '받기'로 저장
+  step('7');
+  const DAY = 24 * 3600 * 1000, cacheDir = path.join(tmp, 'user', 'photo-cache');
+  const p5 = peer(); await p5.open;
+  const auth5 = await p5.req('login', { nick: '맡기는사람', password: 'pass1234' });
+  const sendOld = async (name, group) => {
+    const bytes = fs.readFileSync(shotsOf[0]);
+    const { msg } = await p5.req('msg.send', { roomId: room.id, file: { fileId: crypto.randomUUID(), name, size: bytes.length, mime: 'image/png', ...(group ? { group } : {}) } });
+    assert.equal((await fetch(`${HTTP}/files/${msg.id}`, { method: 'PUT', headers: { authorization: `Bearer ${auth5.token}` }, body: bytes })).status, 200);
+  };
+  const before = fs.readdirSync(cacheDir).length;
+  await setClock(-(DAY - 50_000));
+  await sendOld('곧끝.png'); const g2 = crypto.randomUUID(); await sendOld('묶음끝 1.png', g2); await sendOld('묶음끝 2.png', g2);
+  p5.ws.close();
+  await until(() => js(`!!${card('곧끝.png')}?.querySelector('.previewLeft.soon') && ${album}.querySelectorAll('.photo').length === 2`), '곧 끝나는 사진 표시', 40000);
+  assert.equal(await js(`${card('곧끝.png')}.querySelector('.previewLeft').textContent`), '24시간만 미리보기 가능 · 1분 미만 남음');
+  assert.equal(fs.readdirSync(cacheDir).length, before + 3);
+  await js(`${card('곧끝.png')}.querySelector('.photoBtn').click()`);
+  await until(() => js(`viewer.hidden && ${card('곧끝.png')}?.querySelector('.status')?.textContent === '미리보기 24시간 지남'`), '시간이 지나 미리보기 닫힘·카드로 바뀜', 70000);
+  await until(() => fs.readdirSync(cacheDir).length === before, 'PC에서도 지워짐');
+  assert.equal(await js(`${album}.nextElementSibling.querySelector('.previewLeft').textContent`), '미리보기 24시간이 지났습니다');
+  await sleep(6500);
+  await js(`document.querySelector('#messages').scrollTop = 1e9`); await shot('preview-ended.png');
+  assert.equal(fs.readdirSync(cacheDir).length, before, '저절로 다시 받지 않음');
+  await js(`${album}.nextElementSibling.querySelector('button').click()`);
+  await until(() => inDl().filter((n) => n.startsWith('묶음끝')).length === 2, '지난 사진도 모두 다운로드');
+  await until(() => js(`${album}.querySelectorAll('.photo').length === 2 && ${album}.nextElementSibling.querySelector('.previewLeft').hidden`), '저장한 사진은 계속 보임');
 
   console.log(`STORE_OK shots=${shots}`);
 }

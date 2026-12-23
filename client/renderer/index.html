@@ -138,7 +138,7 @@
   <!-- 사진 미리보기 -->
   <div id="viewer" role="dialog" aria-modal="true" aria-label="사진 미리보기" hidden>
     <div id="viewerBar">
-      <div id="viewerInfo"><b id="viewerName"></b><small id="viewerMeta"></small></div>
+      <div id="viewerInfo"><b id="viewerName"></b><small id="viewerMeta"></small><small id="viewerLeft" class="previewLeft" hidden></small></div>
       <div class="vZoom">
         <button type="button" id="vOut" aria-label="축소" title="축소 ( - )">−</button>
         <button type="button" id="vPct" title="실제 크기 / 화면에 맞추기 ( 0 )">100%</button>
@@ -240,7 +240,7 @@
           <section id="h-file"><h4>파일과 이미지</h4>
             <ul>
               <li><b>보내기</b>: 입력란 위 클립 버튼, 또는 파일을 대화창에 끌어다 놓습니다. 캡처한 화면은 <kbd>Ctrl</kbd>+<kbd>V</kbd>로 붙이면 미리보기가 뜨고 <b>전송</b>을 누르면 갑니다.</li>
-              <li><b>받기</b>: 파일 카드의 <b>받기</b>. 사진은 저절로 작게 보이지만, <b>다운로드</b>를 누르기 전에는 다운로드 폴더에 저장되지 않습니다. 받는 동안 진행 막대가 보입니다.</li>
+              <li><b>받기</b>: 파일 카드의 <b>받기</b>. 사진은 저절로 작게 보이지만, <b>다운로드</b>를 누르기 전에는 저장되지 않습니다. 저장하지 않은 사진은 <b>보낸 때부터 24시간만</b> 볼 수 있고(남은 시간이 사진 아래에 나옵니다), 지나면 이 PC에서 지워집니다. 받는 동안 진행 막대가 보입니다.</li>
               <li><b>사진 미리보기</b>: 작은 사진을 누르면 크게 뜹니다. 마우스 휠이나 <b>+ −</b>로 확대·축소, 끌어서 이동, 두 번 눌러 실제 크기로 봅니다. <kbd>←</kbd> <kbd>→</kbd>나 아래쪽 작은 사진으로 다른 사진을 봅니다.</li>
               <li><b>사진 저장</b>: 대화창 사진 모서리의 화살표나 미리보기의 <b>다운로드</b>를 누릅니다. 한 번에 올린 사진 여러 장은 묶여서 보이고, 아래 <b>모두 다운로드</b>로 한꺼번에 저장합니다. 미리보기의 <b>다른 위치에 저장</b>은 저장할 곳을 고릅니다.</li>
               <li><b>다시 받기</b>: 이미 받은 파일도(사진 제외) 카드 오른쪽의 <b>다시 받기</b>(아래 화살표 모양)로 한 번 더 받을 수 있습니다(지운 경우 등).</li>
