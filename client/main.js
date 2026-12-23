@@ -79,27 +79,29 @@ async function downloadTarget(name) {
 }
 
 // 대화창에 보여 주려고 저절로 받은 사진: 다운로드 폴더가 아니라 프로그램 안쪽 임시 폴더에 둔다.
-// 전체가 500MB를 넘으면 오래된 것부터 지운다(지워진 사진은 그 대화를 열 때 다시 받는다).
-const PHOTO_CACHE_MAX = 500 * 1024 * 1024;
+// 미리보기는 보낸 때부터 24시간만. 파일 이름 앞에 지울 시각을 적어 두고, 그 시각이 되면(꺼져 있었으면 다음에 켤 때) 지운다.
+const PREVIEW_MS = 24 * 60 * 60 * 1000;
 const photoCacheDir = () => path.join(app.getPath('userData'), 'photo-cache');
-async function photoCacheTarget(name) {
+const isCached = (p) => path.dirname(p) === photoCacheDir();
+const cacheExpiry = (p) => { const m = /^(\d{13})-/.exec(path.basename(p)); return m ? Number(m[1]) : null; };
+async function photoCacheTarget(name, expires) {
   await fsp.mkdir(photoCacheDir(), { recursive: true });
   const ext = path.extname(path.basename(String(name)));
-  return path.join(photoCacheDir(), `${randomUUID()}${/^\.[a-z0-9]{1,8}$/i.test(ext) ? ext : ''}`);
+  return path.join(photoCacheDir(), `${Math.round(expires)}-${randomUUID()}${/^\.[a-z0-9]{1,8}$/i.test(ext) ? ext : ''}`);
 }
-async function prunePhotoCache() {
-  try {
-    const files = [];
-    for (const n of await fsp.readdir(photoCacheDir())) {
-      const p = path.join(photoCacheDir(), n), st = await fsp.stat(p).catch(() => null);
-      if (st?.isFile()) files.push({ p, size: st.size, at: st.mtimeMs });
-    }
-    let total = files.reduce((a, f) => a + f.size, 0);
-    for (const f of files.sort((a, b) => a.at - b.at)) {
-      if (total <= PHOTO_CACHE_MAX) break;
-      await fsp.unlink(f.p).then(() => { total -= f.size; }, () => {});
-    }
-  } catch { /* 폴더가 아직 없음 */ }
+let previewTimer = null;
+async function sweepPreviews() {
+  clearTimeout(previewTimer);
+  let next = Date.now() + 60 * 60 * 1000;
+  for (const n of await fsp.readdir(photoCacheDir()).catch(() => [])) {
+    const p = path.join(photoCacheDir(), n);
+    // 0.18에서 받은 사진은 이름에 시각이 없으므로 받은 때부터 24시간
+    const at = cacheExpiry(p) ?? (await fsp.stat(p).then((st) => st.mtimeMs + PREVIEW_MS, () => 0));
+    if (at <= Date.now()) await fsp.unlink(p).catch(() => { next = Date.now() + 60 * 1000; }); // 쓰는 중이면 1분 뒤 다시
+    else next = Math.min(next, at);
+  }
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(sweepPreviews, Math.max(1000, next - Date.now()));
 }
 
 async function registerFile(filePath) {
@@ -192,6 +194,7 @@ function createTray() {
 
 function setup() {
   loadFileMap();
+  sweepPreviews();
   nativeTheme.themeSource = loadTheme();
   app.setAppUserModelId('kr.sarangbang.client');
   createTray();
@@ -317,7 +320,11 @@ function setup() {
   ipcMain.handle('file:local', async (_e, fileId) => {
     const p = fileMap[fileId];
     if (!p) return null;
-    try { await fsp.access(p); return { path: p, url: pathToFileURL(p).href }; } catch { return null; }
+    try {
+      const st = await fsp.stat(p);
+      const expires = isCached(p) ? cacheExpiry(p) ?? st.mtimeMs + PREVIEW_MS : null; // 미리보기로만 있는 사진이면 지워지는 시각
+      return expires && expires <= Date.now() ? null : { path: p, url: pathToFileURL(p).href, expires };
+    } catch { return null; }
   });
 
   ipcMain.handle('file:read', async (_e, fileId, offset, length) => {
@@ -329,8 +336,8 @@ function setup() {
     } finally { await fh.close(); }
   });
 
-  ipcMain.handle('file:saveStart', async (_e, name, cache) => {
-    const target = await (cache ? photoCacheTarget(name) : downloadTarget(name));
+  ipcMain.handle('file:saveStart', async (_e, name, previewEnds) => {
+    const target = await (previewEnds ? photoCacheTarget(name, previewEnds) : downloadTarget(name));
     const handle = nextSave++;
     saves.set(handle, { fh: await fsp.open(target, 'wx'), path: target });
     return handle;
@@ -341,7 +348,7 @@ function setup() {
     await s.fh.close();
     fileMap[fileId] = s.path;
     saveFileMap();
-    if (path.dirname(s.path) === photoCacheDir()) prunePhotoCache();
+    if (isCached(s.path)) sweepPreviews();
     return { path: s.path, url: pathToFileURL(s.path).href };
   });
   // ---- 서버에 잠깐 보관하는 작은 파일: 올리기(보낸 사람) / 받기(받는 사람) ----
@@ -376,9 +383,9 @@ function setup() {
       src.pipe(req);
     });
   }));
-  ipcMain.handle('file:fetchStored', result(async (e, { server, token, msgId, fileId, name, size, cache }) => {
+  ipcMain.handle('file:fetchStored', result(async (e, { server, token, msgId, fileId, name, size, previewEnds }) => {
     const url = fileUrl(server, msgId);
-    const target = await (cache ? photoCacheTarget(name) : downloadTarget(name));
+    const target = await (previewEnds ? photoCacheTarget(name, previewEnds) : downloadTarget(name));
     return new Promise((resolve, reject) => {
       const req = reqOf(url).get(url, { headers: { authorization: `Bearer ${token}` } }, (res) => {
         if (res.statusCode !== 200) {
@@ -402,7 +409,7 @@ function setup() {
           if (total && received !== total) return fail(new Error('크기가 다름'));
           fileMap[fileId] = target;
           saveFileMap();
-          if (cache) prunePhotoCache();
+          if (previewEnds) sweepPreviews();
           resolve({ path: target, url: pathToFileURL(target).href });
         });
         res.pipe(out);
@@ -478,6 +485,7 @@ function setup() {
           to = await downloadTarget(name);
           await fsp.copyFile(src, to, fs.constants.COPYFILE_EXCL);
           savedPhotos.set(fileId, to);
+          if (isCached(src)) { fileMap[fileId] = to; saveFileMap(); } // 저장했으니 24시간이 지나도 이 파일로 계속 보인다
           out.saved++;
         }
         lastSaved = to;
@@ -497,6 +505,7 @@ function setup() {
     try {
       if (path.resolve(r.filePath) !== path.resolve(src)) await fsp.copyFile(src, r.filePath);
       lastSaved = r.filePath;
+      if (isCached(src)) { fileMap[fileId] = r.filePath; saveFileMap(); }
       return { ok: true, name: path.basename(r.filePath) };
     } catch (err) { return { ok: false, message: `저장하지 못했습니다: ${err.message}` }; }
   });
