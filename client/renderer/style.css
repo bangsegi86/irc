@@ -642,3 +642,9 @@ button.link:hover { color: var(--text); }
 #bottomText:empty { display: none; }
 #meBar small, #meBar .sub { white-space: nowrap; }
 #btnLogout { padding-left: 6px; padding-right: 6px; white-space: nowrap; }
+
+/* ---------- 0.24 코드 칸: 줄 맞춤, 치는 동안 색 ---------- */
+::highlight(tok-kw) { color: var(--kw); } ::highlight(tok-str) { color: var(--str); } ::highlight(tok-num) { color: var(--num); } ::highlight(tok-com) { color: var(--com); } ::highlight(tok-key) { color: var(--key); }
+.codeBtns { display: flex; gap: 2px; }
+#toolbar #btnFormat { padding: 0 9px; border: 1px solid var(--line-strong); color: var(--text); font-weight: 600; margin-right: 4px; }
+#toolbar #btnFormat[hidden] { display: none; }
