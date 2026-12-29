@@ -278,6 +278,16 @@ const Editor = (() => {
     paint();
   }
   const preLang = (pre, text) => (pre.dataset.lang === 'auto' ? detectLang(text) || 'text' : pre.dataset.lang);
+  // 붙여넣은 코드는 저절로 줄을 맞춘다. 문법에 맞고 모양만 바뀔 때만(아니면 붙여넣은 그대로 둔다). 원래대로 하려면 Ctrl+Z
+  // whole: 붙여넣은 것이 코드 칸 전부인지. 쓰던 코드 사이에 끼워 넣었으면 JSON만 맞춘다
+  async function formatPasted(pre, whole) {
+    const { text } = codeChars(pre), lang = preLang(pre, text);
+    if (!Formatter.CAN.includes(lang) || (!whole && lang !== 'json')) return;
+    const r = await Formatter.format(lang, text).catch(() => null);
+    if (!r || r.note || r.text === text.trimEnd() || !pre.isConnected || currentPre() !== pre || codeChars(pre).text !== text) return;
+    setCode(pre, r.text, r.text.length);
+    notify('붙여넣은 코드의 줄을 맞췄습니다. 원래대로 하려면 Ctrl+Z');
+  }
   async function formatPre(pre) {
     const text = codeChars(pre).text.replace(/\s+$/, '');
     if (!text.trim()) return notify('코드 칸이 비어 있습니다');
@@ -566,17 +576,19 @@ const Editor = (() => {
       if (pre) { // 코드 블록 안: 줄바꿈까지 그대로
         const range = document.getSelection().getRangeAt(0);
         range.deleteContents();
+        const whole = !preText(pre).trim();
         const node = document.createTextNode(text);
         range.insertNode(node);
         range.setStartAfter(node);
         range.collapse(true);
         paint();
+        formatPasted(pre, whole);
         return;
       }
       // 여러 줄 코드·쿼리면 코드 블록으로 넣는다(블록이 이미 있으면 일반 글로 붙인다)
       const found = thePre() ? null : detectLang(text);
       const lang = text.includes('\n') || (found === 'json' && text.trim().length > 30) ? found : null; // 한 줄로 뭉친 JSON도 코드 칸으로
-      if (lang) insertCode(text, lang);
+      if (lang) formatPasted(insertCode(text, lang), true);
       else document.execCommand('insertText', false, text);
     });
     input.addEventListener('drop', (e) => e.preventDefault());
