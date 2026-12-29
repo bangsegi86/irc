@@ -486,7 +486,7 @@ async function run() {
   await b.req('msg.send', { roomId: room.id, text: '검색표적 회의실은 3층입니다' });
   for (let i = 1; i <= 60; i++) await b.req('msg.send', { roomId: room.id, text: `채우기 ${i}` });
   await until(() => js(win, `[...document.querySelectorAll('#messages .msg .text')].some((n) => n.textContent === '채우기 60')`), '많은 메시지 도착');
-  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true }))`);
+  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true }))`);
   await until(() => js(win, `!searchPanel.hidden && members.hidden && document.activeElement === searchInput && scopeHere.textContent === '이 방'`), 'Ctrl+F 로 검색 열림');
   await js(win, `searchInput.value = '검색표적 3층'; searchInput.dispatchEvent(new Event('input'))`);
   await until(() => js(win, `document.querySelectorAll('#searchResults li').length === 1 && document.querySelectorAll('#searchResults mark').length === 2`), '검색 결과(낱말 강조)');
@@ -541,7 +541,7 @@ async function run() {
 
   // 12. 도움말: F1, 목차, 연결 문제 안내
   step('12');
-  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F1', bubbles: true }))`);
+  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F1', code: 'F1', bubbles: true }))`);
   await until(() => js(win, `!help.hidden && helpNav.children.length >= 10`), '도움말 열림');
   await js(win, `[...helpNav.children].find((x) => x.textContent === '서버에 연결되지 않을 때').click()`);
   await until(() => js(win, `helpNav.querySelector('.on').textContent === '서버에 연결되지 않을 때'`), '목차로 이동');

@@ -1042,7 +1042,7 @@ async function sendPasted() {
 
 // ---------------- 화면 설정: 글자 크기·글꼴·대화창 배경·1:1 창 ----------------
 // 이 PC에 저장(localStorage)되고, 열려 있는 1:1 창에도 바로 적용된다
-const PREF_DEFAULTS = { fontSize: 15, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false, toastSec: 10, capHide: true };
+const PREF_DEFAULTS = { fontSize: 15, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false, toastSec: 10, capHide: true, keys: {} };
 const BG_PRESETS = [
   { id: 'default', label: '기본' }, { id: 'paper', label: '종이', color: '#f5efe3' }, { id: 'sky', label: '하늘', color: '#e1f0fb' },
   { id: 'mint', label: '민트', color: '#def3ea' }, { id: 'peach', label: '살구', color: '#fbe7dd' }, { id: 'lavender', label: '보라', color: '#ebe6f8' },
@@ -1052,6 +1052,105 @@ const COMMON_FONTS = ['맑은 고딕', '나눔고딕', '나눔바른고딕', '�
 function loadPrefs() {
   try { return { ...PREF_DEFAULTS, ...JSON.parse(localStorage.getItem('sb.prefs') || '{}') }; } catch { return { ...PREF_DEFAULTS }; }
 }
+// ---------------- 단축키: 다른 프로그램과 겹치면 바꾸거나 끌 수 있다 ----------------
+// 저장 모양은 'Ctrl+Shift+KeyS'. 글자가 아니라 자판 위치(code)로 봐서 한글 입력 상태에서도 된다.
+const SHORTCUTS = {
+  capture: { label: '화면 캡처', combo: 'Ctrl+Shift+KeyS', button: 'btnCapture' },
+  search: { label: '대화 검색', combo: 'Ctrl+KeyF', button: 'btnSearch' },
+  help: { label: '도움말', combo: 'F1', button: 'btnHelp' },
+};
+const shortcut = (id) => ({ on: true, combo: SHORTCUTS[id].combo, ...state.prefs.keys?.[id] });
+const KEY_SIGNS = { Comma: ',', Period: '.', Slash: '/', Semicolon: ';', Quote: "'", BracketLeft: '[', BracketRight: ']', Backquote: '`', Minus: '-', Equal: '=', Backslash: '\\', Space: 'Space' };
+const IS_MAC = /mac/i.test(navigator.platform);
+// 글을 쓰거나 프로그램을 닫을 때 쓰는 키는 빼앗지 않는다
+const KEYS_TAKEN = ['Ctrl+KeyA', 'Ctrl+KeyC', 'Ctrl+KeyV', 'Ctrl+KeyX', 'Ctrl+KeyZ', 'Ctrl+KeyY', 'Ctrl+Shift+KeyZ', 'Ctrl+Shift+KeyV', 'Ctrl+KeyB', 'Ctrl+KeyI', 'Ctrl+KeyU', 'Alt+F4', 'Ctrl+KeyW', 'Ctrl+KeyQ'];
+function comboOf(e) {
+  return [(e.ctrlKey || (IS_MAC && e.metaKey)) && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.code].filter(Boolean).join('+');
+}
+const keyParts = (combo) => combo.split('+').map((k) => KEY_SIGNS[k] || k.replace(/^(Key|Digit)/, ''));
+const keyText = (combo) => keyParts(combo).join('+');
+// 쓸 수 없는 조합이면 이유
+function comboProblem(e, id) {
+  const combo = comboOf(e), fn = /^F([1-9]|1[0-2])$/.test(e.code);
+  if (e.metaKey && !IS_MAC) return '윈도우 키는 쓸 수 없습니다.';
+  if (!fn && !/^(Key[A-Z]|Digit\d)$/.test(e.code) && !KEY_SIGNS[e.code]) return '글자·숫자·기호 키나 F1~F12를 써 주세요.';
+  if (!fn && !e.ctrlKey && !e.altKey && !(IS_MAC && e.metaKey)) return 'Ctrl이나 Alt와 함께 눌러 주세요. (F1~F12는 하나만 눌러도 됩니다)';
+  if (KEYS_TAKEN.includes(combo)) return `${keyText(combo)}는 글쓰기나 창 닫기에 쓰는 키라 바꿀 수 없습니다.`;
+  const other = Object.keys(SHORTCUTS).find((k) => k !== id && shortcut(k).on && shortcut(k).combo === combo);
+  return other ? `${keyText(combo)}는 '${SHORTCUTS[other].label}'에서 이미 쓰고 있습니다.` : null;
+}
+function setShortcut(id, change) {
+  state.prefs.keys = { ...state.prefs.keys, [id]: { ...shortcut(id), ...change } };
+  savePrefs();
+  renderKeys();
+}
+let recording = null; // 새 단축키를 누르기를 기다리는 항목
+function keyNote(text = '', bad = false) { $('pKeysNote').textContent = text; $('pKeysNote').classList.toggle('bad', bad); }
+function renderKeys() {
+  $('pKeys').replaceChildren(...Object.entries(SHORTCUTS).map(([id, s]) => {
+    const now = shortcut(id), rec = recording === id;
+    return el('div', { className: 'keyRow' },
+      el('label', { className: 'check' }, el('input', { type: 'checkbox', checked: now.on, onchange: (e) => {
+        const same = e.target.checked && Object.keys(SHORTCUTS).find((k) => k !== id && shortcut(k).on && shortcut(k).combo === now.combo);
+        recording = null;
+        if (same) { keyNote(`${keyText(now.combo)}는 '${SHORTCUTS[same].label}'에서 쓰고 있습니다. 먼저 다른 키로 바꿔 주세요.`, true); return renderKeys(); }
+        keyNote();
+        setShortcut(id, { on: e.target.checked });
+      } }), ` ${s.label}`),
+      el('button', { type: 'button', className: `keyBtn ${rec ? 'rec' : ''}`, disabled: !now.on, ariaLabel: `${s.label} 단축키 바꾸기, 지금 ${keyText(now.combo)}`, title: '눌러서 바꾸기', onclick: () => {
+        recording = rec ? null : id;
+        keyNote(rec ? '' : '새로 쓸 키를 누르세요. 그만두려면 Esc');
+        renderKeys();
+      } }, rec ? '키를 누르세요…' : keyText(now.combo)),
+      el('button', { type: 'button', className: 'ghost', title: `기본값(${keyText(s.combo)})으로`, ariaLabel: `${s.label} 단축키 기본값으로`, disabled: now.combo === s.combo && now.on, onclick: () => {
+        recording = null;
+        const same = Object.keys(SHORTCUTS).find((k) => k !== id && shortcut(k).on && shortcut(k).combo === s.combo);
+        if (same) { keyNote(`${keyText(s.combo)}는 지금 '${SHORTCUTS[same].label}'에서 쓰고 있습니다.`, true); return renderKeys(); }
+        keyNote();
+        setShortcut(id, { on: true, combo: s.combo });
+      } }, '기본값'));
+  }));
+}
+// 버튼 설명과 도움말에 지금 단축키를 보여 준다
+function showKeyLabels() {
+  for (const [id, s] of Object.entries(SHORTCUTS)) {
+    const now = shortcut(id);
+    $(s.button).title = now.on ? `${s.label} (${keyText(now.combo)})` : s.label;
+    for (const n of document.querySelectorAll(`[data-key="${id}"]`)) {
+      if (now.on) n.replaceChildren(...keyParts(now.combo).flatMap((k, i) => [...(i ? ['+'] : []), el('kbd', {}, k)]));
+      else n.textContent = '꺼짐';
+    }
+  }
+}
+function initShortcuts() {
+  // 새 단축키를 누르기를 기다리는 동안에는 다른 곳보다 먼저 받는다
+  window.addEventListener('keydown', (e) => {
+    if (!recording) return;
+    if (e.key === 'Tab') { recording = null; keyNote(); return renderKeys(); }
+    e.preventDefault(); e.stopImmediatePropagation();
+    if (e.key === 'Escape') { recording = null; keyNote(); return renderKeys(); }
+    if (/^(Control|Shift|Alt|Meta|OS|HangulMode|HanjaMode|Lang\d)/.test(e.key) || /^(Control|Shift|Alt|Meta)/.test(e.code)) return; // 아직 조합을 누르는 중
+    const id = recording, why = comboProblem(e, id);
+    if (why) return keyNote(why, true);
+    recording = null;
+    keyNote(`${SHORTCUTS[id].label}: ${keyText(comboOf(e))}로 바꿨습니다.`);
+    setShortcut(id, { combo: comboOf(e) });
+  }, true);
+  const free = () => !$('app').hidden && ['modal', 'prefs', 'help'].every((x) => $(x).hidden);
+  const run = {
+    capture: () => free() && state.current && captureToPaste(),
+    search: () => free() && state.current && openSearch(),
+    help: () => openHelp(),
+  };
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey && !IS_MAC) return;
+    const combo = comboOf(e), id = Object.keys(SHORTCUTS).find((k) => shortcut(k).on && shortcut(k).combo === combo);
+    if (!id) return;
+    e.preventDefault();
+    if (!e.repeat) run[id]();
+  });
+}
+
 function savePrefs() { localStorage.setItem('sb.prefs', JSON.stringify(state.prefs)); applyPrefs(); }
 
 // 색이 밝은지(글자를 어둡게 써야 하는지)
@@ -1066,6 +1165,7 @@ const cssUrl = (u) => `url("${String(u).replace(/["\\\n\r]/g, (c) => encodeURICo
 function applyPrefs() {
   const p = state.prefs;
   if (!DM_MODE) window.api.setToastTime(p.toastSec);
+  showKeyLabels();
   const root = document.documentElement.style;
   root.setProperty('--chat-font', `${Math.min(26, Math.max(11, Number(p.fontSize) || 14))}px`);
   if (p.font) root.setProperty('--chat-family', `"${String(p.font).replace(/["\\]/g, '')}", "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", system-ui, sans-serif`);
@@ -1112,6 +1212,7 @@ function renderPrefs() {
   $('pDmPopup').checked = !!p.dmPopup;
   $('pToast').value = String(p.toastSec);
   $('pCapHide').checked = !!p.capHide;
+  renderKeys();
   $('pBgSwatches').replaceChildren(...BG_PRESETS.map((b) => {
     const btn = el('button', { type: 'button', className: p.bg === b.id ? 'on' : '', title: `배경: ${b.label}`, onclick: () => { state.prefs.bg = b.id; savePrefs(); renderPrefs(); } }, b.label);
     btn.style.background = b.color || 'var(--chat)';
@@ -1127,7 +1228,7 @@ async function openPrefs() {
   $('prefs').hidden = false;
   $('pFontSize').focus();
 }
-const closePrefs = () => { $('prefs').hidden = true; Editor.focus(); };
+const closePrefs = () => { recording = null; keyNote(); $('prefs').hidden = true; Editor.focus(); };
 
 function wirePrefs() {
   $('pFontSize').oninput = () => { state.prefs.fontSize = Number($('pFontSize').value); savePrefs(); renderPrefs(); };
@@ -1149,7 +1250,7 @@ function wirePrefs() {
   $('pCapHide').onchange = () => { state.prefs.capHide = $('pCapHide').checked; savePrefs(); };
   $('pToast').onchange = () => { state.prefs.toastSec = Number($('pToast').value); savePrefs(); };
   $('pToastTry').onclick = () => window.api.sampleToast();
-  $('pReset').onclick = () => { state.prefs = { ...PREF_DEFAULTS }; savePrefs(); renderPrefs(); };
+  $('pReset').onclick = () => { recording = null; keyNote(); state.prefs = { ...PREF_DEFAULTS }; savePrefs(); renderPrefs(); };
   $('prefsForm').onsubmit = (e) => { e.preventDefault(); closePrefs(); };
   $('prefs').onclick = (e) => { if (e.target === $('prefs')) closePrefs(); };
   // 다른 창(1:1 창)에서 바꾼 설정도 바로 따라간다
@@ -1902,8 +2003,6 @@ function wire() {
   $('fUrl').addEventListener('input', stopLoginRetry); // 주소를 고치기 시작하면 자동 재시도를 멈춘다
   document.addEventListener('keydown', (e) => {
     if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('li[role="button"]')) { e.preventDefault(); e.target.click(); return; }
-    if (e.key === 'F1') { e.preventDefault(); openHelp(); return; }
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f' && state.current && !$('app').hidden) { e.preventDefault(); openSearch(); return; }
     if (e.key === 'Escape') {
       if (!$('help').hidden) return closeHelp();
       if (!$('prefs').hidden) return closePrefs();
@@ -1957,9 +2056,7 @@ function wire() {
   });
   $('modalCancel').onclick = closeModal;
   $('btnCapture').onclick = captureToPaste;
-  document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyS' && !e.repeat && $('modal').hidden && !$('app').hidden) { e.preventDefault(); captureToPaste(); }
-  });
+  initShortcuts();
   $('btnAttach').onclick = async () => sendFiles(await window.api.pickFiles());
   $('composer').onsubmit = (e) => { e.preventDefault(); sendText(); };
   Editor.init({
