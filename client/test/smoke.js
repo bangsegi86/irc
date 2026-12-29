@@ -415,6 +415,7 @@ async function run() {
   win.close();
   await until(() => !win.isDestroyed() && !win.isVisible(), '닫으면 숨겨짐(종료되지 않음)');
   await sleep(300);
+  for (const w of BrowserWindow.getAllWindows()) if (w.webContents.getURL().includes('toast.html')) w.destroy(); // 트레이 안내 등 앞의 팝업 정리
   await b.req('msg.send', { roomId: room.id, text: `@${myNick} 자리에 계신가요? 급한 일입니다` });
   const findToast = (text) => BrowserWindow.getAllWindows().find((w) => { const u = decodeURIComponent(w.webContents.getURL()).replace(/\+/g, ' '); return u.includes('toast.html') && u.includes(text); });
   const toast = await until(() => findToast('급한 일'), '알림 팝업');
@@ -432,8 +433,13 @@ async function run() {
   await until(() => js(win, `[...document.querySelectorAll('.msg .text')].some((n) => n.textContent.includes('급한 일'))`), '이동한 방에 호출 메시지 표시');
   await shot(win, 'main.png');
 
-  // 9. 팝업은 5초 뒤 스스로 사라진다
+  // 9. 팝업은 정한 시간(여기서는 5초) 뒤 스스로 사라진다
   step('9');
+  assert.equal(await js(win, `state.prefs.toastSec`), 10, '기본 10초');
+  await js(win, `btnPrefs.click()`);
+  await js(win, `pToast.value = '5'; pToast.dispatchEvent(new Event('change')); pToast.scrollIntoView({ block: 'center' })`);
+  await shot(win, 'prefs-toast.png');
+  await js(win, `closePrefs()`);
   win.hide();
   await b.req('call', { userId: (await b.req('users.list')).users.find((u) => u.nick === myNick).id, roomId: room.id });
   const t0 = Date.now();
@@ -441,6 +447,34 @@ async function run() {
   await until(() => toast2.isDestroyed(), '팝업 자동 사라짐', 9000);
   const shown = Date.now() - t0;
   assert.ok(shown > 5000 && shown < 7500, `팝업 표시 시간이 5초 남짓이어야 함 (${shown}ms)`);
+
+  // 9-1. 여러 개는 쌓이고, 마우스를 올리면 안 사라지고, ✕로 닫고, '직접 닫을 때까지'
+  step('9-1');
+  const popups = () => BrowserWindow.getAllWindows().filter((w) => w.webContents.getURL().includes('toast.html')).sort((x, y) => y.getBounds().y - x.getBounds().y);
+  await until(() => popups().length === 0, '앞의 팝업이 모두 사라짐', 12000);
+  const pop = async (text) => { js(win, `window.api.notify(${JSON.stringify(text)}, '쌓기 점검')`); return until(() => findToast(text), text); };
+  const [p1, p2, p3] = [await pop('첫째 알림'), await pop('둘째 알림'), await pop('셋째 알림')];
+  await until(async () => await js(p3, `document.getElementById('toast').classList.contains('in')`), '셋째 올라옴');
+  assert.deepEqual(popups().map((w) => w.id), [p1.id, p2.id, p3.id], '아래부터 온 순서대로 쌓임');
+  assert.equal(p1.getBounds().y - p2.getBounds().y, 92);
+  await js(p1, `document.getElementById('toast').dispatchEvent(new MouseEvent('mouseenter'))`);
+  js(p2, `document.getElementById('close').click()`).catch(() => {});
+  await until(() => p2.isDestroyed(), '✕로 닫힘');
+  assert.equal(win.isVisible(), false, '✕는 창을 열지 않음');
+  await until(() => p1.getBounds().y - p3.getBounds().y === 92, '빈자리는 내려와 채움');
+  await until(() => p3.isDestroyed(), '셋째는 시간이 되어 사라짐', 9000);
+  await sleep(1500);
+  assert.equal(p1.isDestroyed(), false, '마우스를 올려 둔 알림은 남음');
+  await js(p1, `document.getElementById('toast').dispatchEvent(new MouseEvent('mouseleave'))`);
+  await until(() => p1.isDestroyed(), '마우스를 떼면 사라짐', 9000);
+  await js(win, `state.prefs.toastSec = 0; savePrefs()`);
+  const kept = [];
+  for (let i = 1; i <= 5; i++) kept.push(await pop(`계속 ${i}번`));
+  await sleep(6500);
+  assert.deepEqual(kept.map((w) => w.isDestroyed()), [true, false, false, false, false], '직접 닫을 때까지 남고, 4개를 넘으면 오래된 것부터 닫힘');
+  for (const w of kept.slice(1)) js(w, `document.getElementById('close').click()`).catch(() => {});
+  await until(() => popups().length === 0, '모두 닫힘');
+  await js(win, `state.prefs.toastSec = 10; savePrefs()`);
   win.show();
   await js(win, `document.querySelector('#noticeList .notice').click()`);
   await until(() => js(win, `document.querySelectorAll('#noticeList .notice').length === 1`), '알림을 누르면 내역에서 빠짐');
