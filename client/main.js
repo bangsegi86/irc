@@ -105,6 +105,18 @@ async function sweepPreviews() {
   previewTimer = setTimeout(sweepPreviews, Math.max(1000, next - Date.now()));
 }
 
+// 설치가 중간에 멈춰 옆에 남은 data 폴더(build/installer.nsh 참고)를 제자리로 되돌린다. 같은 이름이 있으면 건드리지 않는다
+function restoreKeptData(appDir) {
+  const keep = `${appDir}.data-keep`;
+  const move = (from, to) => {
+    if (!fs.existsSync(to)) return fs.renameSync(from, to);
+    if (!fs.statSync(from).isDirectory()) return;
+    for (const n of fs.readdirSync(from)) move(path.join(from, n), path.join(to, n));
+    if (!fs.readdirSync(from).length) fs.rmdirSync(from);
+  };
+  try { if (fs.existsSync(keep)) move(keep, path.join(appDir, 'data')); } catch (e) { console.error('보관해 둔 data 폴더를 되돌리지 못했습니다.', e); }
+}
+
 async function registerFile(filePath) {
   const st = await fsp.stat(filePath);
   if (!st.isFile()) return null;
@@ -267,6 +279,7 @@ function createTray() {
 }
 
 function setup() {
+  if (app.isPackaged) restoreKeptData(path.dirname(app.getPath('exe')));
   loadFileMap();
   sweepPreviews();
   nativeTheme.themeSource = loadTheme();
@@ -511,9 +524,9 @@ function setup() {
   ipcMain.handle('theme:set', (_e, theme) => setTheme(theme));
   // 메시지 속 웹 주소는 기본 브라우저로 연다(http/https 만)
   ipcMain.handle('open:url', (_e, url) => (/^https?:\/\//i.test(String(url)) ? shell.openExternal(String(url)) : null));
-  // ---------- 업데이트: 우리 서버에 등록된 새 설치 파일을 내려받아 실행한다 ----------
+  // ---------- 업데이트: 우리 서버에 등록된 새 설치 파일을 내려받아 조용히 설치하고 다시 켠다 ----------
   let downloadedUpdate = null;
-  ipcMain.handle('app:info', () => ({ version: APP_VERSION, packaged: app.isPackaged, platform: process.env.SARANGBANG_PLATFORM || process.platform }));
+  ipcMain.handle('app:info', () => ({ version: APP_VERSION, packaged: app.isPackaged, updated: process.argv.includes('--updated'), platform: process.env.SARANGBANG_PLATFORM || process.platform }));
   ipcMain.handle('update:download', async (e, { url, sha256, name }) => {
     if (!/^https?:\/\//i.test(String(url))) throw new Error('업데이트 주소가 올바르지 않습니다.');
     const dir = path.join(app.getPath('userData'), 'updates');
@@ -540,12 +553,17 @@ function setup() {
     downloadedUpdate = target;
     return { path: target, size: received };
   });
-  ipcMain.handle('update:run', () => {
+  // silent: 설치 창 없이 같은 자리에 덮어 설치하고, 끝나면 새 버전을 켠다. 아니면 설치 창을 띄운다(조용한 설치가 안 됐을 때)
+  //   --updated 켜져 있는 프로그램이 닫히기를 기다렸다가 설치 · /S 창 없이 · --force-run 끝나면 실행
+  ipcMain.handle('update:run', async (_e, silent = true) => {
     if (!downloadedUpdate || !fs.existsSync(downloadedUpdate)) throw new Error('먼저 업데이트 파일을 받아야 합니다.');
-    if (process.env.SARANGBANG_NO_RUN) return { skipped: true, path: downloadedUpdate }; // 자동 점검용
-    spawn(downloadedUpdate, [], { detached: true, stdio: 'ignore' }).unref(); // 설치 프로그램을 띄우고
+    const args = silent ? ['--updated', '/S', '--force-run'] : ['--updated'];
+    if (process.env.SARANGBANG_NO_RUN) return { skipped: true, path: downloadedUpdate, args }; // 자동 점검용
+    const child = spawn(downloadedUpdate, args, { detached: true, stdio: 'ignore' });
+    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', (e) => reject(new Error(`설치 프로그램을 실행하지 못했습니다: ${e.message}`))); });
+    child.unref();
     quitting = true;
-    setTimeout(() => app.quit(), 300);                                        // 이 프로그램은 닫는다(설치가 덮어쓸 수 있게)
+    setTimeout(() => app.quit(), 300); // 이 프로그램은 닫는다(설치가 덮어쓸 수 있게)
     return { skipped: false };
   });
 
