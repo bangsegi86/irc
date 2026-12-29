@@ -26,6 +26,7 @@ const state = {
   reconnectTimer: null, loggedIn: false,
   app: { version: '0', platform: '', packaged: false }, update: null, updateDismissed: null,
   lastRoom: null,            // 1:1 대화를 닫으면 돌아갈 방
+  newBelow: 0, // 위를 보는 동안 아래에 쌓인 새 메시지 수
   atLatest: true, newestId: null, loadingNewer: false, // 검색 결과로 이동해 지난 대화를 보는 중인지
   conn: { attempt: 0, since: null, closeReason: null, timer: null, tick: null, nextAt: 0, diag: null }, // 서버 연결이 끊겼을 때
   stats: { p2p: 0, relay: 0, stored: 0 },  // 받은 파일 수(전송 방식별)
@@ -309,7 +310,7 @@ async function changeServer(value) {
     state.conn.since ??= Date.now();
     showConnProblem();
     state.conn.timer = setTimeout(reconnect, 0);
-    throw new Error(e.code === 'bad_token' ? '그 주소는 다른 서버로 보입니다(지금 로그인 정보가 없음). 왼쪽 아래 나가기를 누른 뒤 새 주소로 로그인해 주세요.' : e.message);
+    throw new Error(e.code === 'bad_token' ? '그 주소는 다른 서버로 보입니다(지금 로그인 정보가 없음). 왼쪽 아래 로그아웃을 누른 뒤 새 주소로 로그인해 주세요.' : e.message);
   }
 }
 
@@ -563,7 +564,12 @@ function onMessage(msg) {
   const view = msg.roomId != null ? { type: 'room', id: msg.roomId } : { type: 'dm', id: peerOf(msg) };
   const visible = state.current && keyOf(state.current) === keyOf(view);
   if (visible) {
-    if (state.atLatest) { appendMessage(msg); scrollToBottom(); }
+    if (state.atLatest) {
+      // 위로 올려 지난 대화를 읽는 중이면 끌어내리지 않고, 맨 아래로 단추에 새 메시지 수를 보여 준다
+      const stay = msg.from.id !== state.me.id && fromBottom() > 150;
+      appendMessage(msg);
+      if (stay) { state.newBelow++; showBottomButton(); } else scrollToBottom();
+    }
     else { $('jumpBar').classList.add('news'); $('jumpText').textContent = '새 메시지가 왔습니다. 지난 대화를 보고 있습니다.'; }
   }
   if (DM_MODE || mine) return;
@@ -718,6 +724,7 @@ async function openView(view, { around = null } = {}) {
   $('messages').replaceChildren();
   state.oldestId = state.newestId = null;
   state.atLatest = true;
+  state.newBelow = 0;
   $('jumpBar').classList.remove('news');
   $('jumpText').textContent = '지난 대화를 보고 있습니다.';
   if (around != null) await loadAround(around); else await loadHistory();
@@ -783,6 +790,15 @@ async function loadNewer() {
   } catch { /* 연결 끊김 등: 다음에 다시 */ } finally { state.loadingNewer = false; }
 }
 
+const fromBottom = () => { const b = $('messages'); return b.scrollHeight - b.scrollTop - b.clientHeight; };
+// 맨 아래로 단추: 위로 올려 보는 동안에만. (검색 결과 등 중간 대화를 볼 때는 그 자리에 '최근 대화로' 줄이 있다)
+function showBottomButton() {
+  const far = fromBottom();
+  if (far < 40) state.newBelow = 0;
+  $('btnBottom').hidden = !state.current || !state.atLatest || far <= 150;
+  $('btnBottom').classList.toggle('news', state.newBelow > 0);
+  $('bottomText').textContent = state.newBelow ? `새 메시지 ${state.newBelow}개` : '';
+}
 const scrollToBottom = () => { $('messages').scrollTop = $('messages').scrollHeight; };
 const appendMessage = (msg) => { $('messages').append(buildMessage(msg)); state.newestId = msg.id; fixDays(); };
 
@@ -942,7 +958,14 @@ function buildMessage(msg) {
     else body.append(box);
     renderFile(msg, box, true);
   }
-  node.append(avatar(msg.from), body, el('button', { className: 'replyBtn', onclick: () => setReply(msg) }, '답글'));
+  const single = msg.file && isPhotoFile(msg.file) && !msg.file.group; // 사진 한 장이면 그림을 복사
+  const copyBtn = plainText(msg) || single ? el('button', { className: 'copyBtn', title: single && !plainText(msg) ? '사진 복사' : '메시지 복사', onclick: async () => {
+    if (plainText(msg)) await window.api.copyText(plainText(msg));
+    else return copyPhoto(msg);
+    copyBtn.textContent = '복사됨';
+    setTimeout(() => { copyBtn.textContent = '복사'; }, 1200);
+  } }, '복사') : null;
+  node.append(avatar(msg.from), body, el('div', { className: 'msgActs' }, copyBtn || '', el('button', { className: 'replyBtn', onclick: () => setReply(msg) }, '답글')));
   return node;
 }
 
@@ -1001,6 +1024,17 @@ function addPasted(files) {
   for (const file of files) state.pasted.push({ file, url: URL.createObjectURL(file) });
   renderPasted();
   Editor.focus();
+}
+
+// 메시지의 글자만(서식은 빼고 코드는 줄바꿈까지 그대로)
+function plainText(msg) {
+  if (!msg.rich) return msg.text || '';
+  let out = '';
+  for (const n of msg.rich) {
+    if (n.t === 'code') out += `${out && !out.endsWith('\n') ? '\n' : ''}${n.text}\n`;
+    else out += n.s;
+  }
+  return out.replace(/\n$/, '');
 }
 
 // 화면 캡처: 끌어서 고른 자리를 붙여넣은 이미지처럼 입력란 위에 올린다
@@ -1528,8 +1562,7 @@ async function savePhotoAs() {
   if (r?.ok) { view.list[view.at].expires = null; const b = state.fileBoxes.get(msg.id); if (b?.photo?.expires) await renderFile(msg, b, false); showPreviewLeft(); }
   if (r) showSaved(r.ok ? `저장했습니다: ${r.name}` : r.message, r.ok, !r.ok); // null = 취소
 }
-async function copyPhoto() {
-  const { msg } = view.list[view.at];
+async function copyPhoto(msg = view.list[view.at].msg) {
   let ok = false;
   try {
     const bytes = await window.api.fileBytes(msg.file.fileId);
@@ -1553,7 +1586,7 @@ function initViewer() {
   $('vNext').onclick = () => stepPhoto(1);
   $('vSave').onclick = () => savePhotos([view.list[view.at].msg]);
   $('vSaveAs').onclick = savePhotoAs;
-  $('vCopy').onclick = copyPhoto;
+  $('vCopy').onclick = () => copyPhoto();
   $('btnShowSaved').onclick = () => window.api.showSaved();
   st.addEventListener('wheel', (e) => { e.preventDefault(); setZoom(view.scale * Math.exp(-Math.max(-150, Math.min(150, e.deltaY)) * 0.0018), ...fromCenter(e)); }, { passive: false });
   $('viewerImg').ondblclick = (e) => toggleActual(...fromCenter(e));
@@ -1961,7 +1994,11 @@ function leaveRoom() {
 function wire() {
   $('loginForm').onsubmit = (e) => { e.preventDefault(); doLogin('login'); };
   $('btnRegister').onclick = () => { if ($('loginForm').reportValidity()) doLogin('register'); };
-  $('btnLogout').onclick = logout;
+  $('btnLogout').onclick = () => ask({
+    title: '로그아웃할까요?', okLabel: '로그아웃',
+    body: el('p', {}, '다시 로그인할 때까지 메시지와 알림을 받지 못합니다. 닉네임과 비밀번호를 기억하고 있는지 확인해 주세요.'),
+    onSubmit: () => logout(),
+  });
   $('btnCreate').onclick = createRoom;
   $('btnBrowse').onclick = browseRooms;
   $('btnInvite').onclick = inviteUser;
@@ -1979,6 +2016,9 @@ function wire() {
   $('searchForm').onsubmit = (e) => { e.preventDefault(); runSearch(); };
   for (const r of document.querySelectorAll('#searchForm input[name="scope"]')) r.onchange = runSearch;
   $('btnJumpLatest').onclick = () => openView(state.current);
+  $('messages').addEventListener('scroll', showBottomButton);
+  new ResizeObserver(showBottomButton).observe($('messages'));
+  $('btnBottom').onclick = () => { $('messages').scrollTo({ top: $('messages').scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); Editor.focus(); };
   $('messages').addEventListener('scroll', () => { const b = $('messages'); if (!state.atLatest && b.scrollHeight - b.scrollTop - b.clientHeight < 80) loadNewer(); });
   // 화면 설정 · 도움말
   $('btnPrefs').onclick = openPrefs;
