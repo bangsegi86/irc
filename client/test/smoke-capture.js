@@ -95,6 +95,31 @@ async function run() {
   await sleep(400);
   fs.writeFileSync(path.join(shots, 'capture-pasted.png'), (await win.capturePage()).toPNG());
 
+  // 3-1. 단축키 바꾸기·끄기·겹침 막기
+  const press = (keyCode, ...modifiers) => win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+  const row = (i) => `pKeys.children[${i}]`, label = (i) => js(`${row(i)}.querySelector('.keyBtn').textContent`), note = () => js(`pKeysNote.textContent`);
+  await js(`btnPrefs.click()`); await until(() => js(`!prefs.hidden && pKeys.children.length === 3`), '단축키 목록');
+  assert.deepEqual([await label(0), await label(1), await label(2)], ['Ctrl+Shift+S', 'Ctrl+F', 'F1']);
+  await js(`${row(0)}.querySelector('.keyBtn').click()`);
+  assert.equal(await label(0), '키를 누르세요…');
+  press('F', 'control'); await until(async () => (await note()).includes("'대화 검색'에서 이미"), '겹치는 키 거절');
+  press('C', 'control'); await until(async () => (await note()).includes('글쓰기나 창 닫기'), '글쓰기 키 거절');
+  press('K'); await until(async () => (await note()).includes('Ctrl이나 Alt와 함께'), '글자 하나만은 거절');
+  press('Q', 'control', 'alt'); await until(async () => (await label(0)) === 'Ctrl+Alt+Q', '새 단축키 저장');
+  assert.equal(await js(`btnCapture.title`), '화면 캡처 (Ctrl+Alt+Q)');
+  await js(`${row(2)}.querySelector('.keyBtn').click()`); press('Escape'); await until(async () => (await label(2)) === 'F1', 'Esc로 그만두기');
+  assert.equal(await js(`prefs.hidden`), false, '설정 창은 닫히지 않음');
+  await js(`${row(1)}.querySelector('input').click()`); // 검색 단축키 끄기
+  await sleep(200); fs.writeFileSync(path.join(shots, 'prefs-keys.png'), (await win.capturePage()).toPNG());
+  await js(`closePrefs()`);
+  press('S', 'control', 'shift'); press('F', 'control'); await sleep(900);
+  assert.ok(!overlay() && await js(`searchPanel.hidden`), '예전 캡처 키와 꺼 둔 검색 키는 동작하지 않음');
+  assert.equal(await js(`document.querySelector('td[data-key="search"]').textContent + document.querySelector('td[data-key="capture"]').textContent`), '꺼짐Ctrl+Alt+Q', '도움말도 바뀜');
+  press('Q', 'control', 'alt'); w = await open(); key(w, 'Escape'); await until(() => !overlay(), '새 단축키로 캡처');
+  assert.equal(await js(`shortcut('capture').combo === JSON.parse(localStorage.getItem('sb.prefs')).keys.capture.combo`), true, '다시 켜도 유지되게 저장');
+  await js(`btnPrefs.click()`); await until(() => js(`!prefs.hidden`), '설정'); await js(`${row(0)}.querySelector('.ghost').click()`);
+  assert.equal(await label(0), 'Ctrl+Shift+S', '기본값으로'); await js(`closePrefs()`);
+
   // 4. 전송 → 대화창에 묶음으로
   await js(`sendPasted()`);
   await until(() => js(`document.querySelectorAll('.album.many .file.photo').length === 2`), '캡처 두 장 전송');
