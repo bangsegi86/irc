@@ -1,6 +1,6 @@
 // 작은 파일 서버 보관 점검: 내가 보낸 작은 파일이 서버에 맡겨지고, 상대가 꺼진 뒤에도 그 사람이 보낸 파일을 받을 수 있는지.
 // 실행: SB_NODE=$(which node) npx electron test/smoke-store.js   (서버는 이 점검이 직접 켬)
-const { app, BrowserWindow, nativeImage, dialog } = require('electron');
+const { app, BrowserWindow, nativeImage, dialog, clipboard } = require('electron');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -168,6 +168,15 @@ async function run() {
   assert.equal(await js(`viewer.hidden`), false, '끌기로 닫히지 않음');
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode: '0' });
   await until(async () => (await pct()) === fit, '0 키로 화면에 맞춤');
+  // 복사: 단추, Ctrl+C
+  const copied = () => { const im2 = clipboard.readImage().getSize(); return im2.width === W && im2.height === H; };
+  clipboard.clear();
+  await js(`vCopy.click()`);
+  await until(() => copied() && js(`saveText.textContent.startsWith('사진을 복사했습니다')`), '복사 단추');
+  clipboard.clear();
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'C', modifiers: ['control'] });
+  await until(copied, 'Ctrl+C로 복사');
+  await shot('viewer-copy.png');
   // 다운로드(저장할 곳 고르기)
   const saved = path.join(tmp, '내가 고른 이름.png');
   let asked = null;

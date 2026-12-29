@@ -1034,7 +1034,7 @@ async function sendPasted() {
 
 // ---------------- 화면 설정: 글자 크기·글꼴·대화창 배경·1:1 창 ----------------
 // 이 PC에 저장(localStorage)되고, 열려 있는 1:1 창에도 바로 적용된다
-const PREF_DEFAULTS = { fontSize: 15, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false };
+const PREF_DEFAULTS = { fontSize: 15, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false, toastSec: 10 };
 const BG_PRESETS = [
   { id: 'default', label: '기본' }, { id: 'paper', label: '종이', color: '#f5efe3' }, { id: 'sky', label: '하늘', color: '#e1f0fb' },
   { id: 'mint', label: '민트', color: '#def3ea' }, { id: 'peach', label: '살구', color: '#fbe7dd' }, { id: 'lavender', label: '보라', color: '#ebe6f8' },
@@ -1057,6 +1057,7 @@ const cssUrl = (u) => `url("${String(u).replace(/["\\\n\r]/g, (c) => encodeURICo
 
 function applyPrefs() {
   const p = state.prefs;
+  if (!DM_MODE) window.api.setToastTime(p.toastSec);
   const root = document.documentElement.style;
   root.setProperty('--chat-font', `${Math.min(26, Math.max(11, Number(p.fontSize) || 14))}px`);
   if (p.font) root.setProperty('--chat-family', `"${String(p.font).replace(/["\\]/g, '')}", "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", system-ui, sans-serif`);
@@ -1101,6 +1102,7 @@ function renderPrefs() {
   $('pBgDim').value = p.bgDim;
   $('pBgDimVal').textContent = `${p.bgDim}%`;
   $('pDmPopup').checked = !!p.dmPopup;
+  $('pToast').value = String(p.toastSec);
   $('pBgSwatches').replaceChildren(...BG_PRESETS.map((b) => {
     const btn = el('button', { type: 'button', className: p.bg === b.id ? 'on' : '', title: `배경: ${b.label}`, onclick: () => { state.prefs.bg = b.id; savePrefs(); renderPrefs(); } }, b.label);
     btn.style.background = b.color || 'var(--chat)';
@@ -1135,6 +1137,8 @@ function wirePrefs() {
   $('pBgDim').oninput = () => { state.prefs.bgDim = Number($('pBgDim').value); savePrefs(); renderPrefs(); };
   $('pDmPopup').onchange = () => { state.prefs.dmPopup = $('pDmPopup').checked; savePrefs(); };
   $('pPassword').onclick = () => { closePrefs(); changePassword(); };
+  $('pToast').onchange = () => { state.prefs.toastSec = Number($('pToast').value); savePrefs(); };
+  $('pToastTry').onclick = () => window.api.sampleToast();
   $('pReset').onclick = () => { state.prefs = { ...PREF_DEFAULTS }; savePrefs(); renderPrefs(); };
   $('prefsForm').onsubmit = (e) => { e.preventDefault(); closePrefs(); };
   $('prefs').onclick = (e) => { if (e.target === $('prefs')) closePrefs(); };
@@ -1404,6 +1408,20 @@ async function savePhotoAs() {
   if (r?.ok) { view.list[view.at].expires = null; const b = state.fileBoxes.get(msg.id); if (b?.photo?.expires) await renderFile(msg, b, false); showPreviewLeft(); }
   if (r) showSaved(r.ok ? `저장했습니다: ${r.name}` : r.message, r.ok, !r.ok); // null = 취소
 }
+async function copyPhoto() {
+  const { msg } = view.list[view.at];
+  let ok = false;
+  try {
+    const bytes = await window.api.fileBytes(msg.file.fileId);
+    const bmp = await createImageBitmap(new Blob([bytes], { type: msg.file.mime })); // 휴대폰 사진의 회전 정보도 반영된다
+    const c = el('canvas', { width: bmp.width, height: bmp.height });
+    c.getContext('2d').drawImage(bmp, 0, 0);
+    bmp.close();
+    const png = await new Promise((r) => c.toBlob(r, 'image/png'));
+    ok = await window.api.copyImage(new Uint8Array(await png.arrayBuffer()));
+  } catch { /* 아래에서 안내 */ }
+  showSaved(ok ? '사진을 복사했습니다. 붙여넣을 곳에서 Ctrl+V를 누르세요' : '사진을 복사하지 못했습니다', false, !ok);
+}
 function initViewer() {
   const st = $('viewerStage');
   const fromCenter = (e) => { const r = st.getBoundingClientRect(); return [e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2]; };
@@ -1415,6 +1433,7 @@ function initViewer() {
   $('vNext').onclick = () => stepPhoto(1);
   $('vSave').onclick = () => savePhotos([view.list[view.at].msg]);
   $('vSaveAs').onclick = savePhotoAs;
+  $('vCopy').onclick = copyPhoto;
   $('btnShowSaved').onclick = () => window.api.showSaved();
   st.addEventListener('wheel', (e) => { e.preventDefault(); setZoom(view.scale * Math.exp(-Math.max(-150, Math.min(150, e.deltaY)) * 0.0018), ...fromCenter(e)); }, { passive: false });
   $('viewerImg').ondblclick = (e) => toggleActual(...fromCenter(e));
@@ -1431,6 +1450,10 @@ function initViewer() {
   // 미리보기가 떠 있는 동안에는 여기서만 키를 처리한다
   document.addEventListener('keydown', (e) => {
     if ($('viewer').hidden) return;
+    if (e.ctrlKey || e.metaKey) { // 한글 입력 상태에서도 되도록 글자가 아니라 자판 위치로 본다
+      if (e.code === 'KeyC') { e.preventDefault(); e.stopPropagation(); if (!e.repeat) copyPhoto(); }
+      return;
+    }
     const run = { Escape: closeViewer, ArrowLeft: () => stepPhoto(-1), ArrowRight: () => stepPhoto(1), '+': () => setZoom(view.scale * 1.25), '=': () => setZoom(view.scale * 1.25), '-': () => setZoom(view.scale / 1.25), 0: () => toggleActual() }[e.key];
     e.stopPropagation();
     if (run) { e.preventDefault(); run(); }
