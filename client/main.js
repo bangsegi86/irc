@@ -151,6 +151,8 @@ function createWindow(query, opts) {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
   win.on('focus', () => win.flashFrame(false));
+  // 따로 연 1:1 창을 보면 그 사람의 알림을 지운다
+  win.on('focus', () => { const peer = [...dmWindows].find(([, w]) => w === win)?.[0]; if (peer != null) for (const w of toasts.filter((t) => t.toastTarget?.dm === peer)) w.destroy(); });
   return win;
 }
 
@@ -289,6 +291,10 @@ function setup() {
   session.defaultSession.setPermissionCheckHandler(() => true);
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(true));
   mainWindow = createWindow({}, { title: APP_TITLE });
+  // 채팅창을 열거나 보면 떠 있던 알림은 필요 없으므로 모두 지운다
+  const clearToasts = () => { for (const w of [...toasts]) w.destroy(); };
+  mainWindow.on('focus', clearToasts);
+  mainWindow.on('show', clearToasts);
   mainWindow.on('page-title-updated', (e) => { if (PROFILE) e.preventDefault(); }); // 어느 창인지 구분되게 제목 유지
 
   // 창을 닫으면 종료하지 않고 트레이로 들어간다. 완전히 끄려면 트레이 메뉴의 '종료'.

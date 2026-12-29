@@ -17,7 +17,7 @@ const Editor = (() => {
   };
   const COMMENTS = { sql: '--[^\\n]*|/\\*[\\s\\S]*?\\*/', javascript: '//[^\\n]*|/\\*[\\s\\S]*?\\*/', python: '#[^\\n]*' };
 
-  let input, toolbar, langSel, hint, codeBtn, onSend;
+  let input, toolbar, langSel, codeBtn, onSend;
   let activePre = null; // 마지막으로 커서가 있던 코드 블록(언어 선택 대상)
   const colorKey = {}; // 'rgb(r, g, b)' -> 팔레트 이름
 
@@ -178,11 +178,38 @@ const Editor = (() => {
     return null;
   }
 
+  // 지금 자리의 배경색. 색만 고르고 아직 글자를 치지 않았으면(브라우저가 알려 주지 않음) 고른 색을 기억해 둔 것을 쓴다
+  let nextBg = null; // { node, offset, bg }
+  function currentBg() {
+    const sel = document.getSelection();
+    if (nextBg && sel.isCollapsed && sel.anchorNode === nextBg.node && sel.anchorOffset === nextBg.offset) return nextBg.bg;
+    nextBg = null;
+    let n = sel.anchorNode;
+    if (!sel.isCollapsed && n) { // 고른 글자의 첫 글자가 있는 곳
+      const r = sel.getRangeAt(0);
+      n = r.startContainer.nodeType === Node.TEXT_NODE ? r.startContainer : r.startContainer.childNodes[r.startOffset] || r.startContainer;
+      if (n.nodeType === Node.TEXT_NODE && n === r.startContainer && r.startOffset === n.length) { const w = document.createTreeWalker(input, NodeFilter.SHOW_TEXT); w.currentNode = n; n = w.nextNode() || n; }
+      while (n.firstChild) n = n.firstChild;
+    }
+    for (; n && n !== input; n = n.parentNode) if (n.style?.backgroundColor) return colorKey[n.style.backgroundColor] || null;
+    return null;
+  }
+  function setBg(bg) {
+    // 글자를 고르지 않고 끌 때 'transparent' 는 크로미움이 무시해서 뒤에 친 글자도 계속 칠해진다 → 눈에 안 보이는 다른 색으로 바꾼다(보낼 때는 색 없음으로 친다)
+    exec('hiliteColor', bg ? PALETTE[bg] : document.getSelection().isCollapsed ? 'rgba(0, 0, 0, 0.004)' : 'transparent');
+    const sel = document.getSelection();
+    nextBg = sel.isCollapsed ? { node: sel.anchorNode, offset: sel.anchorOffset, bg } : null;
+    refreshToolbar();
+  }
+
   function refreshToolbar() {
     const inside = !!selectionNode();
     const pre = currentPre();
     if (pre) activePre = pre;
     for (const b of toolbar.querySelectorAll('[data-cmd]')) b.classList.toggle('on', inside && !pre && document.queryCommandState(b.dataset.cmd));
+    // 지금 자리(또는 이제부터 칠 글자)의 배경색 단추에 표시
+    const bg = inside && !pre ? currentBg() : null;
+    for (const b of toolbar.querySelectorAll('[data-bg]')) { const on = !!b.dataset.bg && b.dataset.bg === bg; b.classList.toggle('on', on); b.ariaPressed = String(on); }
     const size = inside && !pre ? currentSize() : null;
     for (const b of toolbar.querySelectorAll('[data-size]')) b.classList.toggle('on', b.dataset.size === size);
     // 코드 블록 안에서는 글자 서식 대신 언어 선택을 보여 준다
@@ -192,7 +219,6 @@ const Editor = (() => {
     codeBtn.textContent = inCode ? '코드 밖으로' : '</> 코드';
     langSel.hidden = !inCode;
     if (pre) langSel.value = pre.dataset.lang;
-    hint.textContent = inCode ? "코드 블록 안 — Enter 줄바꿈 · Ctrl+Enter 전송 · '코드 밖으로' 버튼이나 ↓ 키로 블록 아래에서 글을 씁니다. (코드 블록은 메시지당 하나, 맨 위에 놓입니다)" : '';
   }
 
   function setLang(pre, lang) {
@@ -331,7 +357,6 @@ const Editor = (() => {
     input = document.getElementById('input');
     toolbar = document.getElementById('toolbar');
     langSel = document.getElementById('codeLang');
-    hint = document.getElementById('composeHint');
     codeBtn = document.getElementById('btnCode');
     mentionBox = el('div', { id: 'mentionBox', role: 'listbox', ariaLabel: '호출할 사람', hidden: true });
     document.getElementById('composer').append(mentionBox);
@@ -349,15 +374,26 @@ const Editor = (() => {
       if (b.id === 'btnCode') { const pre = currentPre() || (document.activeElement === langSel ? activePre : null); if (pre) exitCode(pre); else insertCode(); return; }
       if (currentPre()) return; // 코드 블록 안에서는 글자 서식을 쓰지 않는다
       if (b.dataset.cmd) exec(b.dataset.cmd);
-      else if (b.dataset.bg != null) exec('hiliteColor', b.dataset.bg ? PALETTE[b.dataset.bg] : 'transparent');
+      else if (b.dataset.bg != null) setBg(b.classList.contains('on') ? null : b.dataset.bg || null); // 켜진 색을 다시 누르면 없앤다
       else if (b.dataset.size) exec('fontSize', currentSize() === b.dataset.size ? '3' : SIZE_TO_FONT[b.dataset.size]); // 같은 크기를 다시 누르면 보통으로
-      else if (b.id === 'btnClearFmt') { exec('hiliteColor', 'transparent'); exec('removeFormat'); }
     });
     langSel.addEventListener('change', () => {
       if (activePre?.isConnected) { setLang(activePre, langSel.value); input.focus(); placeCaret(activePre, false); }
       refreshToolbar();
     });
     langSel.addEventListener('blur', refreshToolbar);
+    // 코드 블록 아래 빈 곳을 두 번·세 번 누르면 브라우저가 바로 앞의 글자(코드의 끝)를 골라 블록 안으로 들어가 버린다 → 아래에 그대로 둔다
+    input.addEventListener('mousedown', (e) => {
+      const pre = thePre();
+      if (e.detail < 2 || !pre || pre.contains(e.target)) return;
+      let after = '';
+      for (let n = pre.nextSibling; n; n = n.nextSibling) after += n.textContent;
+      if (!after.trim()) { e.preventDefault(); if (currentPre() || !selectionNode()) exitCode(pre); }
+    });
+    input.addEventListener('dblclick', (e) => {
+      const pre = thePre(), sel = document.getSelection();
+      if (pre && !pre.contains(e.target) && sel.rangeCount && sel.getRangeAt(0).intersectsNode(pre)) exitCode(pre);
+    });
     document.addEventListener('selectionchange', () => { refreshToolbar(); if (mention.open) updateMention(); });
 
     input.addEventListener('keydown', (e) => {
