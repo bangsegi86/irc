@@ -80,6 +80,9 @@ async function run() {
     await shot(win, 'update.png');
     await js(win, `btnUpdate.click()`);
     await until(() => js(win, `updateText.textContent === '새 버전 99.0.0 설치 파일을 받았습니다.'`), '서버에서 내려받기 완료');
+    assert.deepEqual((await js(win, `window.api.runUpdate(true)`)).args, ['--updated', '/S', '--force-run'], '창 없이 설치하고 다시 켜기');
+    assert.equal(await js(win, `localStorage.getItem('sb.updateTried')`), '99.0.0');
+    assert.deepEqual((await js(win, `window.api.runUpdate(false)`)).args, ['--updated'], '두 번째는 설치 창');
     const got = fs.readFileSync(path.join(tmp, 'user', 'updates', 'Sarangbang Setup 99.0.0.exe'));
     assert.ok(got.equals(fs.readFileSync(path.join(process.env.SB_SERVER_DATA, 'updates', 'client-win.exe'))), '받은 설치 파일이 서버의 것과 같아야 함');
     // 받은 파일이 손상된 경우(해시 불일치)에는 실행하지 않고 알린다
@@ -486,7 +489,7 @@ async function run() {
   await b.req('msg.send', { roomId: room.id, text: '검색표적 회의실은 3층입니다' });
   for (let i = 1; i <= 60; i++) await b.req('msg.send', { roomId: room.id, text: `채우기 ${i}` });
   await until(() => js(win, `[...document.querySelectorAll('#messages .msg .text')].some((n) => n.textContent === '채우기 60')`), '많은 메시지 도착');
-  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true }))`);
+  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true }))`);
   await until(() => js(win, `!searchPanel.hidden && members.hidden && document.activeElement === searchInput && scopeHere.textContent === '이 방'`), 'Ctrl+F 로 검색 열림');
   await js(win, `searchInput.value = '검색표적 3층'; searchInput.dispatchEvent(new Event('input'))`);
   await until(() => js(win, `document.querySelectorAll('#searchResults li').length === 1 && document.querySelectorAll('#searchResults mark').length === 2`), '검색 결과(낱말 강조)');
@@ -541,7 +544,7 @@ async function run() {
 
   // 12. 도움말: F1, 목차, 연결 문제 안내
   step('12');
-  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F1', bubbles: true }))`);
+  await js(win, `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F1', code: 'F1', bubbles: true }))`);
   await until(() => js(win, `!help.hidden && helpNav.children.length >= 10`), '도움말 열림');
   await js(win, `[...helpNav.children].find((x) => x.textContent === '서버에 연결되지 않을 때').click()`);
   await until(() => js(win, `helpNav.querySelector('.on').textContent === '서버에 연결되지 않을 때'`), '목차로 이동');
