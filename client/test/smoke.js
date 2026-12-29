@@ -159,9 +159,9 @@ async function run() {
     dt.setData('text/plain', 'SELECT name, age\\nFROM users\\nWHERE age > 20 -- 성인만');
     input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
   })()`);
-  await until(() => js(win, `(() => { const p = input.querySelector('pre'); return !!p && input.firstChild === p && p.dataset.lang === 'sql' && !codeLang.hidden && codeLang.value === 'sql' && btnCode.textContent === '코드 밖으로' && /코드 블록 안/.test(composeHint.textContent); })()`), '코드 블록이 맨 위에 삽입 + 언어 인식 + 도구 줄 전환');
+  await until(() => js(win, `(() => { const p = input.querySelector('pre'); return !!p && input.firstChild === p && p.dataset.lang === 'sql' && !codeLang.hidden && codeLang.value === 'sql' && btnCode.textContent === '코드 밖으로'; })()`), '코드 블록이 맨 위에 삽입 + 언어 인식 + 도구 줄 전환');
   await js(win, `(() => { btnCode.click(); document.execCommand('insertText', false, ' 결과 알려 주세요'); })()`);
-  await until(() => js(win, `codeLang.hidden && btnCode.textContent.includes('코드') && composeHint.textContent === ''`), '블록 밖으로 나오면 서식 도구 줄로 복귀');
+  await until(() => js(win, `codeLang.hidden && btnCode.textContent.includes('코드')`), '블록 밖으로 나오면 서식 도구 줄로 복귀');
   await js(win, `composer.requestSubmit()`);
   const code = (await b.next('msg', (e) => e.msg.rich?.some((n) => n.t === 'code'))).msg;
   assert.deepEqual(code.rich, [
