@@ -88,6 +88,26 @@ async function run() {
   const key = async (keyCode, ...modifiers) => { win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers }); if (keyCode === 'Enter' || keyCode === 'Return') win.webContents.sendInputEvent({ type: 'char', keyCode: '\r', modifiers }); win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers }); await sleep(80); };
   await js(`(() => { input.focus(); const dt = new DataTransfer(); dt.setData('text/plain', '{"code":200,"data":{"items":[{"id":1,"name":"가"}]}}'); input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); })()`);
   assert.equal(await js(`!btnFormat.hidden && !!document.querySelector('#input pre')`), true, '한 줄 JSON도 코드 칸으로, 단추 보임');
+  // 5-0. 붙여넣으면 저절로 맞춤(빈 입력란 / 이미 연 코드 칸), Ctrl+Z로 원래대로, 문법이 틀리면 그대로
+  const paste = (t) => js(`(() => { input.focus(); const dt = new DataTransfer(); dt.setData('text/plain', ${JSON.stringify(t)}); input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); })()`);
+  const nice = JSON.stringify({ user: { id: 1, name: 'John Doe', email: 'john@example.com', website: 'https://vivoldi.com', age: 30, active: true, roles: ['admin', 'user'], address: { street: '123 Main St', city: 'New York', country: 'USA' }, metadata: null } }, null, 2);
+  const messy = nice.replace(/^ {6}("admin|"user"$|"street|"city|"country)/gm, ' $1');
+  assert.ok(messy !== nice && messy.includes('\n "admin",\n "user"\n    ],'));
+  await js(`Editor.clear()`); await paste(messy.replace(/\n/g, '\r\n'));
+  await until(async () => (await code()) === nice, '입력란에 붙여넣으면 저절로 맞춤');
+  await shot('code-paste.png');
+  await key('Z', 'control'); assert.equal(await code(), messy, 'Ctrl+Z로 붙여넣은 그대로');
+  for (const lang of ['auto', 'json']) {
+    await js(`Editor.clear(); Editor.insertCode('', '${lang}')`); await paste(messy);
+    await until(async () => (await code()) === nice, `코드 칸(${lang})에 붙여넣기`);
+  }
+  await js(`Editor.clear(); Editor.insertCode('', 'javascript')`); await paste('function a(){\nreturn 1;\n}');
+  await until(async () => (await code()) === 'function a() {\n  return 1;\n}', 'JS 붙여넣기');
+  await js(`getSelection().collapse(document.querySelector('#input pre').firstChild, 0)`); await paste('let  b=1;\n'); await sleep(500);
+  assert.ok((await code()).startsWith('let  b=1;\nfunction'), '쓰던 JS 사이에 붙이면 건드리지 않음');
+  await js(`Editor.clear(); Editor.insertCode('', 'json')`); await paste('{\n"a":1,\n}'); await sleep(400);
+  assert.equal(await code(), '{\n"a":1,\n}', '문법이 틀리면 붙여넣은 그대로(단추를 누르면 맞춤)');
+  await js(`Editor.clear(); Editor.insertCode('{"code":200,"data":{"items":[{"id":1,"name":"가"}]}}', 'json')`);
   await js(`btnFormat.click()`);
   await until(async () => (await code())?.includes('\n          "name": "가"') || (await code())?.split('\n').length === 11, '단추로 줄 맞춤');
   await shot('code-json.png');
