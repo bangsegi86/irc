@@ -226,9 +226,14 @@ function checkUpdate(update) {
   state.update = newer;
   const show = !!newer && state.updateDismissed !== newer.version;
   $('updateBar').hidden = !show;
+  if (!newer && state.app.updated && !state.updatedShown) { // 방금 업데이트로 다시 켜졌다
+    state.updatedShown = true;
+    localStorage.removeItem('sb.updateTried');
+    showSaved(`새 버전 ${state.app.version}(으)로 업데이트했습니다`, false);
+  }
   if (!show) return;
   const windows = state.app.platform === 'win32';
-  $('updateText').textContent = `새 버전 ${newer.version} 이 있습니다. (지금 ${state.app.version})${windows ? '' : ' 윈도우용 설치 파일만 제공됩니다.'}`;
+  $('updateText').textContent = `새 버전 ${newer.version} 이 있습니다. (지금 ${state.app.version})${windows ? ' 누르면 설치 후 저절로 다시 켜집니다.' : ' 윈도우용 설치 파일만 제공됩니다.'}`;
   $('btnUpdate').hidden = !windows;
   $('btnUpdate').disabled = false;
   $('btnUpdate').textContent = '지금 업데이트';
@@ -243,8 +248,12 @@ async function doUpdate() {
     const base = localStorage.getItem('sb.url').replace(/^ws/i, 'http'); // ws://주소 → http://주소 (같은 포트)
     $('updateText').textContent = `새 버전 ${u.version} 을 서버에서 받는 중… 0%`;
     await window.api.downloadUpdate({ url: `${base}/update/client?token=${encodeURIComponent(localStorage.getItem('sb.token'))}`, sha256: u.sha256, name: u.name });
-    $('updateText').textContent = '설치 프로그램을 엽니다. 이 프로그램은 잠시 후 닫힙니다…';
-    const r = await window.api.runUpdate();
+    // 같은 버전을 조용히 설치하려 했는데 여전히 옛 버전이면(백신 등이 막은 경우) 이번에는 설치 창을 띄운다
+    const silent = localStorage.getItem('sb.updateTried') !== u.version;
+    localStorage.setItem('sb.updateTried', u.version);
+    $('updateText').textContent = silent ? '설치하는 중입니다. 잠시 닫혔다가 새 버전으로 다시 켜집니다…' : '자동 설치가 되지 않아 설치 창을 엽니다. 안내에 따라 설치해 주세요…';
+    await new Promise((ok) => setTimeout(ok, 1500)); // 안내를 읽을 틈
+    const r = await window.api.runUpdate(silent);
     if (r.skipped) $('updateText').textContent = `새 버전 ${u.version} 설치 파일을 받았습니다.`;
   } catch (e) {
     $('updateText').textContent = `업데이트 실패: ${String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`;

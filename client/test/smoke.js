@@ -80,6 +80,9 @@ async function run() {
     await shot(win, 'update.png');
     await js(win, `btnUpdate.click()`);
     await until(() => js(win, `updateText.textContent === '새 버전 99.0.0 설치 파일을 받았습니다.'`), '서버에서 내려받기 완료');
+    assert.deepEqual((await js(win, `window.api.runUpdate(true)`)).args, ['--updated', '/S', '--force-run'], '창 없이 설치하고 다시 켜기');
+    assert.equal(await js(win, `localStorage.getItem('sb.updateTried')`), '99.0.0');
+    assert.deepEqual((await js(win, `window.api.runUpdate(false)`)).args, ['--updated'], '두 번째는 설치 창');
     const got = fs.readFileSync(path.join(tmp, 'user', 'updates', 'Sarangbang Setup 99.0.0.exe'));
     assert.ok(got.equals(fs.readFileSync(path.join(process.env.SB_SERVER_DATA, 'updates', 'client-win.exe'))), '받은 설치 파일이 서버의 것과 같아야 함');
     // 받은 파일이 손상된 경우(해시 불일치)에는 실행하지 않고 알린다
