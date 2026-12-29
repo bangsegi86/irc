@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; img-src blob:">
+  <title>화면 캡처</title>
+  <link rel="stylesheet" href="capture.css">
+</head>
+<body>
+  <img id="shot" alt="" draggable="false">
+  <div id="shade"></div>
+  <div id="sel" hidden><span id="size"></span></div>
+  <div id="hint">끌어서 캡처할 곳을 고르세요<span><kbd>Enter</kbd> 화면 전체</span><span><kbd>Esc</kbd> 취소</span></div>
+  <script src="capture.js"></script>
+</body>
+</html>

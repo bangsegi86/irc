@@ -1,0 +1,12 @@
+@font-face { font-family: "Pretendard Variable"; src: url(../assets/fonts/PretendardVariable.woff2) format("woff2-variations"); font-weight: 45 920; font-display: swap; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #000; cursor: crosshair; user-select: none; font: 14px/1.4 "Pretendard Variable", "Malgun Gothic", "맑은 고딕", system-ui, sans-serif; }
+[hidden] { display: none !important; }
+#shot { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; pointer-events: none; }
+/* 고르기 전에는 화면 전체를 어둡게, 고르는 중에는 고른 곳만 밝게(바깥 그림자가 어둠) */
+#shade { position: fixed; inset: 0; background: rgba(2, 6, 23, .45); pointer-events: none; }
+#sel { position: fixed; box-sizing: border-box; outline: 2px solid #3B82F6; box-shadow: 0 0 0 100vmax rgba(2, 6, 23, .45); pointer-events: none; }
+#size { position: absolute; left: 0; top: -30px; padding: 2px 8px; border-radius: 6px; background: #0F172A; color: #F1F5F9; font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#sel.top #size { top: 6px; left: 6px; }
+#hint { position: fixed; top: 28px; left: 50%; transform: translateX(-50%); display: flex; gap: 18px; padding: 10px 18px; border-radius: 999px; background: #0F172A; border: 1px solid #475569; color: #F1F5F9; font-weight: 600; white-space: nowrap; pointer-events: none; }
+#hint span { color: #B6C2D2; font-weight: 500; }
+kbd { padding: 1px 6px; border: 1px solid #64748B; border-radius: 5px; font: inherit; font-size: 12px; color: #F1F5F9; }
