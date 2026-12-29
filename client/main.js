@@ -1,5 +1,5 @@
 // 사랑방 클라이언트 메인 프로세스: 창·트레이·알림 팝업 관리, 파일 읽기/쓰기
-const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeImage, screen, clipboard, nativeTheme, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeImage, screen, clipboard, nativeTheme, session, desktopCapturer } = require('electron');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
@@ -184,6 +184,73 @@ function showToast(title, body, target) {
   win.once('ready-to-show', () => win.showInactive());
 }
 
+// ---------------- 화면 캡처 ----------------
+// 모든 모니터를 먼저 찍고, 모니터마다 그 그림을 꽉 채운 창을 띄워 끌어서 고르게 한다.
+let capture = null; // { windows: Map(webContents.id -> { win, image }), finish }
+async function shootScreens() {
+  const out = [];
+  for (const d of screen.getAllDisplays()) {
+    // 실제 화소 크기로 찍는다(배율 125%·150% 화면에서도 흐려지지 않게)
+    const size = { width: Math.round(d.size.width * d.scaleFactor), height: Math.round(d.size.height * d.scaleFactor) };
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: size });
+    const src = sources.find((s) => s.display_id === String(d.id)) || sources[out.length];
+    if (src && !src.thumbnail.isEmpty()) out.push({ display: d, image: src.thumbnail });
+  }
+  return out;
+}
+async function captureScreen(owner, hide) {
+  if (capture) return { ok: false, busy: true };
+  capture = { windows: new Map(), finish: null };
+  let timer = null;
+  try {
+    if (hide) { owner.hide(); await new Promise((r) => setTimeout(r, 350)); } // 창이 사라지는 움직임이 끝난 뒤에 찍는다
+    const shots = await shootScreens();
+    if (!shots.length) return { ok: false, message: '화면을 캡처하지 못했습니다.' };
+    const picked = await new Promise((resolve) => {
+      capture.finish = resolve;
+      timer = setTimeout(() => resolve({ failed: true }), 10_000); // 고르는 창이 안 뜨면 포기(뜨면 해제)
+      let waiting = shots.length;
+      for (const { display, image } of shots) {
+        const win = new BrowserWindow({
+          ...display.bounds, frame: false, show: false, resizable: false, movable: false, minimizable: false, maximizable: false, enableLargerThanScreen: true,
+          skipTaskbar: true, hasShadow: false, roundedCorners: false, backgroundColor: '#000000', title: '화면 캡처',
+          webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
+        });
+        win.setAlwaysOnTop(true, 'screen-saver');
+        capture.windows.set(win.webContents.id, {
+          win, image,
+          ready: () => {
+            win.setBounds(display.bounds); // 모니터마다 배율이 다르면 만들 때의 크기가 어긋날 수 있어 한 번 더 맞춘다
+            win.show();
+            if (--waiting) return;
+            clearTimeout(timer);
+            const here = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id;
+            const i = shots.findIndex((s) => s.display.id === here);
+            [...capture.windows.values()][Math.max(0, i)].win.focus();
+          },
+        });
+        win.on('closed', () => resolve(null));
+        win.webContents.on('render-process-gone', () => resolve({ failed: true }));
+        win.loadFile(path.join(__dirname, 'renderer', 'capture.html'));
+      }
+    });
+    if (picked?.failed) return { ok: false, message: '화면을 캡처하지 못했습니다.' };
+    if (!picked) return { ok: false, canceled: true };
+    const { rect, image } = picked, { width, height } = image.getSize();
+    const x = Math.min(width - 1, Math.round(rect.x * width)), y = Math.min(height - 1, Math.round(rect.y * height));
+    const png = image.crop({ x, y, width: Math.max(1, Math.min(width - x, Math.round(rect.w * width))), height: Math.max(1, Math.min(height - y, Math.round(rect.h * height))) }).toPNG();
+    return { ok: true, png };
+  } catch (e) {
+    console.error('화면 캡처 실패', e);
+    return { ok: false, message: '화면을 캡처하지 못했습니다.' };
+  } finally {
+    clearTimeout(timer);
+    for (const { win } of capture.windows.values()) if (!win.isDestroyed()) win.destroy();
+    capture = null;
+    if (!owner.isDestroyed()) { owner.show(); owner.focus(); }
+  }
+}
+
 function createTray() {
   try {
     tray = new Tray(nativeImage.createFromPath(asset('tray.png')));
@@ -295,6 +362,10 @@ function setup() {
     if (sender && sender.isVisible() && !sender.isFocused()) sender.flashFrame(true);
   });
 
+  ipcMain.handle('capture:start', (e, hide) => captureScreen(BrowserWindow.fromWebContents(e.sender), !!hide));
+  ipcMain.handle('capture:image', (e) => { const { image } = capture.windows.get(e.sender.id); return { jpeg: image.toJPEG(92), ...image.getSize() }; });
+  ipcMain.handle('capture:ready', (e) => { capture?.windows.get(e.sender.id)?.ready(); });
+  ipcMain.handle('capture:done', (e, rect) => { const w = capture?.windows.get(e.sender.id); if (w) capture.finish(rect ? { rect, image: w.image } : null); });
   ipcMain.handle('toast:close', (e) => { const w = BrowserWindow.fromWebContents(e.sender); if (toasts.includes(w)) w.destroy(); });
   ipcMain.handle('toast:time', (_e, sec) => { const n = Number(sec); toastMs = Number.isFinite(n) && n >= 0 ? Math.min(n, 3600) * 1000 : 10000; });
   ipcMain.handle('toast:sample', () => showToast('알림은 이렇게 보입니다', toastMs ? `${toastMs / 1000}초 동안 떠 있습니다. 마우스를 올려 두면 사라지지 않습니다.` : '✕를 누를 때까지 떠 있습니다.', null));

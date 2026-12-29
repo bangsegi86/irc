@@ -345,7 +345,7 @@ const Editor = (() => {
     toolbar.addEventListener('mousedown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
     toolbar.addEventListener('click', (e) => {
       const b = e.target.closest('button');
-      if (!b || b.id === 'btnAttach') return;
+      if (!b || b.id === 'btnAttach' || b.id === 'btnCapture') return;
       if (b.id === 'btnCode') { const pre = currentPre() || (document.activeElement === langSel ? activePre : null); if (pre) exitCode(pre); else insertCode(); return; }
       if (currentPre()) return; // 코드 블록 안에서는 글자 서식을 쓰지 않는다
       if (b.dataset.cmd) exec(b.dataset.cmd);

@@ -994,6 +994,14 @@ function addPasted(files) {
   Editor.focus();
 }
 
+// 화면 캡처: 끌어서 고른 자리를 붙여넣은 이미지처럼 입력란 위에 올린다
+async function captureToPaste() {
+  if (!state.current) return;
+  const r = await window.api.captureStart(state.prefs.capHide);
+  if (r.ok) addPasted([new File([r.png], '캡처.png', { type: 'image/png' })]);
+  else if (r.message) showSaved(r.message, false, true);
+}
+
 function removePasted(item) {
   URL.revokeObjectURL(item.url);
   state.pasted = state.pasted.filter((p) => p !== item);
@@ -1034,7 +1042,7 @@ async function sendPasted() {
 
 // ---------------- 화면 설정: 글자 크기·글꼴·대화창 배경·1:1 창 ----------------
 // 이 PC에 저장(localStorage)되고, 열려 있는 1:1 창에도 바로 적용된다
-const PREF_DEFAULTS = { fontSize: 15, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false, toastSec: 10 };
+const PREF_DEFAULTS = { fontSize: 15, font: '', bg: 'default', bgColor: '#e3f1fb', bgImage: '', bgDim: 40, dmPopup: false, toastSec: 10, capHide: true };
 const BG_PRESETS = [
   { id: 'default', label: '기본' }, { id: 'paper', label: '종이', color: '#f5efe3' }, { id: 'sky', label: '하늘', color: '#e1f0fb' },
   { id: 'mint', label: '민트', color: '#def3ea' }, { id: 'peach', label: '살구', color: '#fbe7dd' }, { id: 'lavender', label: '보라', color: '#ebe6f8' },
@@ -1103,6 +1111,7 @@ function renderPrefs() {
   $('pBgDimVal').textContent = `${p.bgDim}%`;
   $('pDmPopup').checked = !!p.dmPopup;
   $('pToast').value = String(p.toastSec);
+  $('pCapHide').checked = !!p.capHide;
   $('pBgSwatches').replaceChildren(...BG_PRESETS.map((b) => {
     const btn = el('button', { type: 'button', className: p.bg === b.id ? 'on' : '', title: `배경: ${b.label}`, onclick: () => { state.prefs.bg = b.id; savePrefs(); renderPrefs(); } }, b.label);
     btn.style.background = b.color || 'var(--chat)';
@@ -1137,6 +1146,7 @@ function wirePrefs() {
   $('pBgDim').oninput = () => { state.prefs.bgDim = Number($('pBgDim').value); savePrefs(); renderPrefs(); };
   $('pDmPopup').onchange = () => { state.prefs.dmPopup = $('pDmPopup').checked; savePrefs(); };
   $('pPassword').onclick = () => { closePrefs(); changePassword(); };
+  $('pCapHide').onchange = () => { state.prefs.capHide = $('pCapHide').checked; savePrefs(); };
   $('pToast').onchange = () => { state.prefs.toastSec = Number($('pToast').value); savePrefs(); };
   $('pToastTry').onclick = () => window.api.sampleToast();
   $('pReset').onclick = () => { state.prefs = { ...PREF_DEFAULTS }; savePrefs(); renderPrefs(); };
@@ -1946,6 +1956,10 @@ function wire() {
     if (n) gotoNotice(n);
   });
   $('modalCancel').onclick = closeModal;
+  $('btnCapture').onclick = captureToPaste;
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyS' && !e.repeat && $('modal').hidden && !$('app').hidden) { e.preventDefault(); captureToPaste(); }
+  });
   $('btnAttach').onclick = async () => sendFiles(await window.api.pickFiles());
   $('composer').onsubmit = (e) => { e.preventDefault(); sendText(); };
   Editor.init({
