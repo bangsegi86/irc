@@ -20,12 +20,13 @@ const PROFILE = (process.env.SARANGBANG_PROFILE || '').replace(/[^\w-]/g, '').sl
 if (PROFILE) app.setPath('userData', path.join(app.getPath('appData'), `${app.getName()}-${PROFILE}`));
 const APP_TITLE = PROFILE ? `사랑방 (테스트용 ${PROFILE})` : '사랑방';
 
-const TOAST_MS = 5000;       // 알림 팝업이 떠 있는 시간
+let toastMs = 10000;         // 알림 팝업이 떠 있는 시간(화면 설정에서 바꿈, 0 = 직접 닫을 때까지)
+const TOAST_MAX = 4;         // 한꺼번에 쌓아 보여 주는 수
 const TOAST_SLIDE_MS = 300;  // 올라오고 내려가는 시간
 
 let mainWindow = null;
 let tray = null;
-let toastWindow = null;
+const toasts = [];           // 떠 있는 알림 팝업(오래된 것부터)
 let quitting = false;
 const dmWindows = new Map(); // 상대 ID -> 창
 const saves = new Map();     // 저장 중인 파일: 핸들 -> { fh, path }
@@ -158,23 +159,29 @@ function openDm(peerId, nick) {
 
 const isActive = (win) => !!win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && win.isFocused();
 
-// 화면 우측 하단에서 올라왔다가 5초 뒤 내려가는 알림 팝업. target: 눌렀을 때 갈 곳
-function showToast(title, body, target) {
-  if (toastWindow && !toastWindow.isDestroyed()) toastWindow.destroy();
+// 화면 우측 하단에서 올라오는 알림 팝업. target: 눌렀을 때 갈 곳
+// 여러 개가 오면 위로 쌓인다(최대 TOAST_MAX개, 넘으면 오래된 것부터 닫음). 사라지는 시간은 toast.js 가 잰다(마우스를 올리면 멈춤).
+const TOAST_W = 360, TOAST_H = 104, TOAST_STEP = 92;
+function layoutToasts() {
   const { workArea } = screen.getPrimaryDisplay();
-  const width = 360, height = 104;
-  const win = toastWindow = new BrowserWindow({
-    width, height, x: workArea.x + workArea.width - width - 12, y: workArea.y + workArea.height - height,
+  toasts.forEach((w, i) => w.setBounds({ x: workArea.x + workArea.width - TOAST_W - 12, y: workArea.y + workArea.height - TOAST_H - i * TOAST_STEP, width: TOAST_W, height: TOAST_H }));
+}
+function showToast(title, body, target) {
+  while (toasts.length >= TOAST_MAX) toasts[0].destroy();
+  const win = new BrowserWindow({
+    width: TOAST_W, height: TOAST_H,
     frame: false, transparent: true, resizable: false, movable: false, minimizable: false, maximizable: false,
     skipTaskbar: true, alwaysOnTop: true, focusable: false, hasShadow: false, show: false,
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   });
+  toasts.push(win);
+  win.on('closed', () => { const i = toasts.indexOf(win); if (i >= 0) toasts.splice(i, 1); layoutToasts(); });
+  win.webContents.on('render-process-gone', () => win.destroy());
   win.setAlwaysOnTop(true, 'screen-saver');
   win.toastTarget = target || null;
-  win.loadFile(path.join(__dirname, 'renderer', 'toast.html'), { query: { title: String(title), body: String(body || ''), ms: String(TOAST_MS), slide: String(TOAST_SLIDE_MS) } });
+  layoutToasts();
+  win.loadFile(path.join(__dirname, 'renderer', 'toast.html'), { query: { title: String(title), body: String(body || ''), ms: String(toastMs), slide: String(TOAST_SLIDE_MS) } });
   win.once('ready-to-show', () => win.showInactive());
-  setTimeout(() => { if (!win.isDestroyed()) win.destroy(); }, TOAST_MS + TOAST_SLIDE_MS * 2 + 200);
-  win.on('closed', () => { if (toastWindow === win) toastWindow = null; });
 }
 
 function createTray() {
@@ -288,9 +295,14 @@ function setup() {
     if (sender && sender.isVisible() && !sender.isFocused()) sender.flashFrame(true);
   });
 
+  ipcMain.handle('toast:close', (e) => { const w = BrowserWindow.fromWebContents(e.sender); if (toasts.includes(w)) w.destroy(); });
+  ipcMain.handle('toast:time', (_e, sec) => { const n = Number(sec); toastMs = Number.isFinite(n) && n >= 0 ? Math.min(n, 3600) * 1000 : 10000; });
+  ipcMain.handle('toast:sample', () => showToast('알림은 이렇게 보입니다', toastMs ? `${toastMs / 1000}초 동안 떠 있습니다. 마우스를 올려 두면 사라지지 않습니다.` : '✕를 누를 때까지 떠 있습니다.', null));
   ipcMain.handle('toast:click', (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     const target = win?.toastTarget;
+    // 같은 사람의 1:1 알림이 여러 개 떠 있으면 함께 닫는다
+    if (target?.dm) for (const w of toasts.filter((x) => x !== win && x.toastTarget?.dm === target.dm)) w.destroy();
     win?.destroy();
     if (target?.dm && dmWindows.has(target.dm)) return openDm(target.dm, target.nick); // 따로 열린 1:1 창이 있으면 그 창으로
     showMain();
@@ -466,6 +478,14 @@ function setup() {
     return { skipped: false };
   });
 
+  // 사진 복사: 창이 원본을 읽어 PNG로 바꾼 뒤(어떤 형식이든) 클립보드에 그림으로 넣는다
+  ipcMain.handle('file:bytes', async (_e, fileId) => { const p = fileMap[fileId]; return p ? fsp.readFile(p).catch(() => null) : null; });
+  ipcMain.handle('clipboard:image', (_e, png) => {
+    const img = nativeImage.createFromBuffer(Buffer.from(png));
+    if (img.isEmpty()) return false;
+    clipboard.writeImage(img);
+    return true;
+  });
   ipcMain.handle('clipboard:write', (_e, text) => clipboard.writeText(String(text)));
   ipcMain.handle('pasted:openFolder', () => shell.openPath(pastedDir()));
   ipcMain.handle('pasted:dir', () => pastedDir());

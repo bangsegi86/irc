@@ -608,3 +608,8 @@ button.link:hover { color: var(--text); }
 #viewerInfo small.previewLeft { color: #FCD34D; }
 #viewerInfo small.previewLeft[hidden] { display: none; }
 .photoWrap { position: relative; width: fit-content; }
+
+/* 0.20 알림 시간 */
+.toastRow { gap: 8px; margin: 6px 0 12px; }
+.toastRow select { flex: 1; width: auto; margin: 0; }
+.toastRow button { flex: none; }
