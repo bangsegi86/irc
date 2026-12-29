@@ -17,7 +17,7 @@ const Editor = (() => {
   };
   const COMMENTS = { sql: '--[^\\n]*|/\\*[\\s\\S]*?\\*/', javascript: '//[^\\n]*|/\\*[\\s\\S]*?\\*/', python: '#[^\\n]*' };
 
-  let input, toolbar, langSel, codeBtn, onSend;
+  let input, toolbar, langSel, codeBtn, onSend, fmtBtn, notify = () => {};
   let activePre = null; // 마지막으로 커서가 있던 코드 블록(언어 선택 대상)
   const colorKey = {}; // 'rgb(r, g, b)' -> 팔레트 이름
 
@@ -26,7 +26,7 @@ const Editor = (() => {
   // ---------- 언어 자동 인식 ----------
   function detectLang(text) {
     const t = text.trim();
-    if (/^[{[]/.test(t)) { try { JSON.parse(t); return 'json'; } catch { /* JSON 아님 */ } }
+    if (/^[{[]/.test(t)) { try { JSON.parse(t); return 'json'; } catch { /* 문법이 틀린 JSON도 아래에서 */ } if (/^[{[][\s{[]*"[^"\n]*"\s*[:,\]]/.test(t) && !/=>|\bfunction\b/.test(t)) return 'json'; }
     if (/^\s*(select|insert\s+into|update|delete\s+from|create\s+(table|index|view)|alter\s+table|drop\s+table|with\s+\w+\s+as)\b/im.test(t) && /\b(from|into|set|table|values|index|view|as)\b/i.test(t)) return 'sql';
     if (/^\s*(def \w+\(|class \w+.*:\s*$|import \w+|from [\w.]+ import )/m.test(t) || /^\s*(if|for|while) .+:\s*$/m.test(t)) return 'python';
     if (/\b(const|let|var) \w+\s*=|\bfunction\s*\w*\(|=>|console\.\w+\(|;\s*$/m.test(t) && /[{}();]/.test(t)) return 'javascript';
@@ -35,12 +35,14 @@ const Editor = (() => {
   }
 
   // ---------- 코드 색 입히기 ----------
-  function highlight(lang, text) {
-    const span = (cls, s) => el('span', { className: cls }, s);
+  const highlight = (lang, text) => tokens(lang, text).map(([cls, s]) => (cls ? el('span', { className: cls }, s) : s));
+  // [색 이름 또는 null, 글자] 조각들
+  function tokens(lang, text) {
+    const span = (cls, s) => [cls, s];
     if (lang === 'markdown') {
-      return text.split(/(\n)/).map((line) => (/^#{1,6} /.test(line) ? span('tok-kw', line) : /^\s*([-*]|\d+\.) /.test(line) ? span('tok-num', line) : /^```/.test(line) ? span('tok-com', line) : line));
+      return text.split(/(\n)/).map((line) => (/^#{1,6} /.test(line) ? span('tok-kw', line) : /^\s*([-*]|\d+\.) /.test(line) ? span('tok-num', line) : /^```/.test(line) ? span('tok-com', line) : [null, line]));
     }
-    if (!KEYWORDS[lang]) return [text];
+    if (!KEYWORDS[lang]) return [[null, text]];
     const words = new Set(KEYWORDS[lang]);
     const re = new RegExp(`(${COMMENTS[lang] || '(?!)'})|('(?:[^'\\\\\\n]|\\\\.)*'|"(?:[^"\\\\\\n]|\\\\.)*"|\`(?:[^\`\\\\]|\\\\.)*\`)|(\\b\\d+(?:\\.\\d+)?\\b)|([A-Za-z_][A-Za-z0-9_]*)`, 'g');
     const out = [];
@@ -52,24 +54,36 @@ const Editor = (() => {
       else if (m[3]) cls = 'tok-num';
       else if (words.has(lang === 'sql' ? m[4].toLowerCase() : m[4])) cls = 'tok-kw';
       if (!cls) continue;
-      if (m.index > last) out.push(text.slice(last, m.index));
+      if (m.index > last) out.push([null, text.slice(last, m.index)]);
       out.push(span(cls, m[0]));
       last = re.lastIndex;
     }
-    if (last < text.length) out.push(text.slice(last));
+    if (last < text.length) out.push([null, text.slice(last)]);
     return out;
   }
 
   // ---------- 받은 메시지 그리기 (사용자 입력은 항상 글자로만 넣는다) ----------
   function codeBlock(node) {
+    let shown = node.text; // 줄 맞춤을 누르면 내 화면에서만 바뀐다
     const copy = el('button', { type: 'button', className: 'copy', onclick: () => {
-      window.api.copyText(node.text);
+      window.api.copyText(shown);
       copy.textContent = '복사됨';
       setTimeout(() => { copy.textContent = '복사'; }, 1200);
     } }, '복사');
+    const pre = el('pre', {}, ...highlight(node.lang, node.text));
+    const tidy = Formatter.CAN.includes(node.lang) ? el('button', { type: 'button', className: 'tidy', title: '내 화면에서만 줄을 맞춰 봅니다', onclick: async () => {
+      if (shown === node.text) {
+        const r = await Formatter.format(node.lang, node.text).catch((e) => ({ text: node.text, note: e.message }));
+        if (r.note) notify(r.note);
+        else if (r.text === node.text) notify('이미 줄이 맞춰져 있습니다');
+        shown = r.text;
+      } else shown = node.text;
+      pre.replaceChildren(...highlight(node.lang, shown));
+      tidy.textContent = shown === node.text ? '줄 맞춤' : '원래대로';
+    } }, '줄 맞춤') : '';
     return el('div', { className: 'code' },
-      el('div', { className: 'codeHead' }, el('span', {}, LANG_LABEL[node.lang] || LANG_LABEL.text), copy),
-      el('pre', {}, ...highlight(node.lang, node.text)));
+      el('div', { className: 'codeHead' }, el('span', {}, LANG_LABEL[node.lang] || LANG_LABEL.text), el('span', { className: 'codeBtns' }, tidy, copy)),
+      pre);
   }
 
   function renderRich(nodes, textNodes) {
@@ -217,13 +231,134 @@ const Editor = (() => {
     toolbar.classList.toggle('codeMode', inCode);
     codeBtn.classList.toggle('on', inCode);
     codeBtn.textContent = inCode ? '코드 밖으로' : '</> 코드';
-    langSel.hidden = !inCode;
+    langSel.hidden = fmtBtn.hidden = !inCode;
     if (pre) langSel.value = pre.dataset.lang;
+  }
+
+  // ---------- 코드 칸 편집: 줄 맞춤, 자동 들여쓰기, Tab, 치는 동안 색 입히기 ----------
+  // 코드 칸의 글자(끝의 줄바꿈까지 그대로)와, 그 글자 번호 ↔ 화면 위치
+  function codeChars(pre) {
+    const spots = []; // { node, start, len, br }
+    let text = '';
+    (function walk(node) {
+      for (const c of node.childNodes) {
+        if (c.nodeType === Node.TEXT_NODE) { spots.push({ node: c, start: text.length, len: c.length }); text += c.data; }
+        else if (c.tagName === 'BR') { spots.push({ node: c, start: text.length, len: 1, br: true }); text += '\n'; }
+        else { if (c.tagName === 'DIV' && text && !text.endsWith('\n')) text += '\n'; walk(c); }
+      }
+    })(pre);
+    return { text, spots };
+  }
+  function offsetOf(pre, node, offset) {
+    const r = document.createRange();
+    r.setStart(pre, 0); r.setEnd(node, offset);
+    const box = document.createElement('pre'); box.append(r.cloneContents());
+    return codeChars(box).text.length;
+  }
+  function pointAt(pre, at) {
+    const { spots } = codeChars(pre);
+    for (const s of spots) {
+      if (!s.br && at >= s.start && at <= s.start + s.len) return [s.node, at - s.start];
+      if (s.br && at === s.start) return [s.node.parentNode, [...s.node.parentNode.childNodes].indexOf(s.node)];
+    }
+    return [pre, pre.childNodes.length];
+  }
+  function codeSel(pre) {
+    const r = document.getSelection().getRangeAt(0);
+    return [offsetOf(pre, r.startContainer, r.startOffset), offsetOf(pre, r.endContainer, r.endOffset)];
+  }
+  // 코드 칸 전체를 바꾼다. 브라우저의 되돌리기가 모르는 변경이라 Ctrl+Z 는 여기서 따로 처리한다
+  let undoStep = null; // { pre, before, sel, after }
+  function setCode(pre, text, start, end = start, keepUndo = true) {
+    if (keepUndo) undoStep = { pre, before: codeChars(pre).text, sel: codeSel(pre), after: text };
+    pre.textContent = text;
+    if (!text) pre.append(document.createElement('br'));
+    const sel = document.getSelection();
+    sel.setBaseAndExtent(...pointAt(pre, Math.min(start, text.length)), ...pointAt(pre, Math.min(end, text.length)));
+    paint();
+  }
+  const preLang = (pre, text) => (pre.dataset.lang === 'auto' ? detectLang(text) || 'text' : pre.dataset.lang);
+  async function formatPre(pre) {
+    const text = codeChars(pre).text.replace(/\s+$/, '');
+    if (!text.trim()) return notify('코드 칸이 비어 있습니다');
+    const r = await Formatter.format(preLang(pre, text), text).catch((e) => ({ text, note: e.message }));
+    if (!pre.isConnected || codeChars(pre).text.replace(/\s+$/, '') !== text) return; // 그사이 고쳤으면 덮어쓰지 않는다
+    if (r.note) notify(r.note); else if (r.text === text) notify('이미 줄이 맞춰져 있습니다');
+    if (!currentPre()) { input.focus(); placeCaret(pre, false); }
+    if (r.text !== text) setCode(pre, r.text, r.text.length);
+    refreshToolbar();
+  }
+  // Enter: 윗줄의 들여쓰기를 이어받고, 여는 괄호(파이썬은 :) 뒤에서는 한 단계 더
+  const unitOf = (pre, text) => (preLang(pre, text) === 'python' ? '    ' : '  ');
+  function codeKey(e, pre) {
+    const { text } = codeChars(pre);
+    const [a, b] = codeSel(pre), unit = unitOf(pre, text), lineStart = text.lastIndexOf('\n', a - 1) + 1, before = text.slice(lineStart, a);
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ' && !e.shiftKey && undoStep?.pre === pre && text === undoStep.after) {
+      const u = undoStep; undoStep = null;
+      setCode(pre, u.before, ...u.sel, false);
+      return true;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return false;
+    if (e.key === 'Enter') {
+      const indent = /^[ \t]*/.exec(before)[0], head = before.trimEnd(), open = head.slice(-1);
+      const deeper = '{[('.includes(open || ' ') || (open === ':' && preLang(pre, text) === 'python');
+      const pair = { '{': '}', '[': ']', '(': ')' }[open];
+      document.execCommand('insertLineBreak');
+      const add = indent + (deeper ? unit : '');
+      if (add) document.execCommand('insertText', false, add);
+      if (pair && text[b] === pair) { // 괄호 사이에서 Enter: 닫는 괄호는 아랫줄로 보내고 커서는 가운데
+        document.execCommand('insertLineBreak');
+        if (indent) document.execCommand('insertText', false, indent);
+        const sel = document.getSelection();
+        sel.collapse(...pointAt(pre, a + 1 + add.length));
+      }
+      return true;
+    }
+    if (e.key === 'Tab') {
+      if (a === b && !e.shiftKey) { document.execCommand('insertText', false, unit); return true; }
+      const endAt = b > a && text[b - 1] === '\n' ? b - 1 : b; // 다음 줄 맨 앞까지 고른 경우 그 줄은 빼고
+      const lineEnd = text.indexOf('\n', endAt) < 0 ? text.length : text.indexOf('\n', endAt);
+      const lines = text.slice(lineStart, lineEnd).split('\n');
+      const moved = lines.map((l) => (e.shiftKey ? l.replace(new RegExp(`^(\t| {1,${unit.length}})`), '') : l && unit + l));
+      const first = moved[0].length - lines[0].length, total = moved.join('\n').length - (lineEnd - lineStart);
+      if (total) setCode(pre, text.slice(0, lineStart) + moved.join('\n') + text.slice(lineEnd), Math.max(lineStart, a + first), Math.max(lineStart, b + total));
+      return true;
+    }
+    if (a === b && ['}', ']', ')'].includes(e.key) && before && !before.trim() && before.endsWith(unit)) { // 닫는 괄호를 치면 한 단계 앞으로
+      for (let i = 0; i < unit.length; i++) document.execCommand('delete');
+      return false; // 글자는 브라우저가 넣는다
+    }
+    return false;
+  }
+  // 치는 동안 색: 글자(DOM)는 건드리지 않고 색만 얹는다(CSS Custom Highlight) → 한글 입력·커서에 영향이 없다
+  const COLORS = ['tok-kw', 'tok-str', 'tok-num', 'tok-com', 'tok-key'];
+  function paint() {
+    if (!window.CSS?.highlights) return;
+    const marks = Object.fromEntries(COLORS.map((c) => [c, []]));
+    const pre = thePre();
+    if (pre) {
+      const { text, spots } = codeChars(pre);
+      let at = 0, i = 0;
+      if (text.length < 100000) for (const [cls, s] of tokens(preLang(pre, text), text)) {
+        const end = at + s.length;
+        if (cls) for (let k = i; k < spots.length && spots[k].start < end; k++) {
+          const p = spots[k];
+          if (p.start + p.len <= at) { i = k; continue; }
+          if (p.br) continue;
+          const r = document.createRange();
+          r.setStart(p.node, Math.max(0, at - p.start)); r.setEnd(p.node, Math.min(p.len, end - p.start));
+          marks[cls].push(r);
+        }
+        at = end;
+      }
+    }
+    for (const c of COLORS) CSS.highlights.set(c, new Highlight(...marks[c]));
   }
 
   function setLang(pre, lang) {
     pre.dataset.lang = lang;
     pre.dataset.label = lang === 'auto' ? '코드 · 언어 자동 인식' : `코드 · ${LANG_LABEL[lang]}`;
+    if (pre.isConnected) paint();
   }
 
   function placeCaret(node, atStart) {
@@ -255,6 +390,7 @@ const Editor = (() => {
     input.prepend(pre);
     if (!pre.nextSibling) input.append(document.createElement('br')); // 블록 아래에 글을 쓸 자리
     placeCaret(pre, !content);
+    paint();
     activePre = pre;
     refreshToolbar();
     return pre;
@@ -290,6 +426,8 @@ const Editor = (() => {
 
   function clear() {
     input.replaceChildren();
+    undoStep = null;
+    paint();
     activePre = null;
     closeMention();
     refreshToolbar();
@@ -358,6 +496,8 @@ const Editor = (() => {
     toolbar = document.getElementById('toolbar');
     langSel = document.getElementById('codeLang');
     codeBtn = document.getElementById('btnCode');
+    fmtBtn = document.getElementById('btnFormat');
+    if (opts.notify) notify = opts.notify;
     mentionBox = el('div', { id: 'mentionBox', role: 'listbox', ariaLabel: '호출할 사람', hidden: true });
     document.getElementById('composer').append(mentionBox);
 
@@ -372,6 +512,7 @@ const Editor = (() => {
       const b = e.target.closest('button');
       if (!b || b.id === 'btnAttach' || b.id === 'btnCapture') return;
       if (b.id === 'btnCode') { const pre = currentPre() || (document.activeElement === langSel ? activePre : null); if (pre) exitCode(pre); else insertCode(); return; }
+      if (b.id === 'btnFormat') { const pre = currentPre() || activePre; if (pre?.isConnected) formatPre(pre); return; }
       if (currentPre()) return; // 코드 블록 안에서는 글자 서식을 쓰지 않는다
       if (b.dataset.cmd) exec(b.dataset.cmd);
       else if (b.dataset.bg != null) setBg(b.classList.contains('on') ? null : b.dataset.bg || null); // 켜진 색을 다시 누르면 없앤다
@@ -404,16 +545,16 @@ const Editor = (() => {
       }
       const pre = currentPre();
       if (e.key === 'Enter' && !e.isComposing) { // 한글 조합 중의 Enter는 건드리지 않는다
-        if (pre && !(e.ctrlKey || e.metaKey)) { e.preventDefault(); document.execCommand('insertLineBreak'); return; } // 코드 안: 줄바꿈
+        if (pre && !(e.ctrlKey || e.metaKey)) { e.preventDefault(); codeKey(e, pre); return; } // 코드 안: 줄바꿈
         if (pre || !e.shiftKey) { e.preventDefault(); onSend(); }                                                  // 그 밖: Enter 전송, Shift+Enter 줄바꿈
         return;
       }
       if (!pre) return;
-      if (e.key === 'Tab') { e.preventDefault(); document.execCommand('insertText', false, '  '); }
+      if (codeKey(e, pre)) { e.preventDefault(); return; }
       if (e.key === 'Backspace' && !preText(pre)) { e.preventDefault(); const next = pre.nextSibling; pre.remove(); if (next?.isConnected) placeCaret(next, true); cleanup(); refreshToolbar(); } // 빈 블록은 지운다
     });
     const cleanup = () => { if (!input.textContent && !input.querySelector('pre, br + br')) input.replaceChildren(); };
-    input.addEventListener('input', () => { normalize(); cleanup(); updateMention(); });
+    input.addEventListener('input', () => { normalize(); cleanup(); updateMention(); paint(); });
     input.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== input) closeMention(); }, 150));
     input.addEventListener('paste', (e) => {
       if (imagesIn(e).length) return; // 이미지는 화면 쪽에서 미리보기로 처리한다
@@ -429,10 +570,12 @@ const Editor = (() => {
         range.insertNode(node);
         range.setStartAfter(node);
         range.collapse(true);
+        paint();
         return;
       }
       // 여러 줄 코드·쿼리면 코드 블록으로 넣는다(블록이 이미 있으면 일반 글로 붙인다)
-      const lang = text.includes('\n') && !thePre() ? detectLang(text) : null;
+      const found = thePre() ? null : detectLang(text);
+      const lang = text.includes('\n') || (found === 'json' && text.trim().length > 30) ? found : null; // 한 줄로 뭉친 JSON도 코드 칸으로
       if (lang) insertCode(text, lang);
       else document.execCommand('insertText', false, text);
     });

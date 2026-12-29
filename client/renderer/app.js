@@ -2110,6 +2110,7 @@ function wire() {
   $('composer').onsubmit = (e) => { e.preventDefault(); sendText(); };
   Editor.init({
     onSend: sendText,
+    notify: (text) => showSaved(text, false),
     // '@' 를 쳤을 때 보여 줄 사람: 지금 방의 구성원(나 제외). 1:1 대화에서는 띄우지 않는다
     getMembers: () => (state.current?.type === 'room' ? (state.rooms.get(state.current.id)?.members || []).filter((m) => m.id !== state.me.id) : []),
     memberRow: (m) => [avatar(m, 24), el('span', { className: 'name' }, m.nick), el('span', { className: `dot ${m.online ? 'on' : ''}`, title: m.online ? '접속 중' : '자리 비움' })],
