@@ -181,7 +181,7 @@ async function run() {
     const t = input.firstChild; getSelection().collapse(t, 3);           // 글 중간에 커서
     btnCode.click();                                                       // → 블록은 맨 위에
     document.execCommand('insertText', false, 'def f(x):');
-    key('Enter'); key('Tab');
+    key('Enter'); // ':' 뒤에서는 저절로 들여쓴다
     document.execCommand('insertText', false, 'return x');
     codeLang.value = 'python'; codeLang.dispatchEvent(new Event('change'));
     const first = Editor.getContent();
@@ -197,7 +197,7 @@ async function run() {
     document.execCommand('insertText', false, '맨앞');
     return { first, inSame, pres: input.querySelectorAll('pre').length, top: input.firstChild.nodeName, text: Editor.getContent().rich.filter((n) => !n.t).map((n) => n.s).join(''), code: Editor.getContent().rich.find((n) => n.t).text, order: Editor.getContent().rich.map((n) => n.t || 'text').join(',') };
   })()`);
-  assert.deepEqual(typed.first, { rich: [{ t: 'code', lang: 'python', text: 'def f(x):\n  return x' }, { s: '앞글 뒷글' }] });
+  assert.deepEqual(typed.first, { rich: [{ t: 'code', lang: 'python', text: 'def f(x):\n    return x' }, { s: '앞글 뒷글' }] });
   assert.deepEqual([typed.inSame, typed.pres, typed.top], [true, 1, 'PRE'], '코드 블록은 하나만, 맨 위에 있어야 함');
   assert.equal(typed.order, 'code,text', '보낼 내용도 코드 → 글 순서여야 함');
   assert.ok(typed.text.includes('앞글 뒷글') && typed.text.includes('SELECT 1'), `블록 밖의 글은 블록 아래에 남아야 함: ${typed.text}`);
